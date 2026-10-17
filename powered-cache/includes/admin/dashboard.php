@@ -7,28 +7,26 @@
 
 namespace PoweredCache\Admin\Dashboard;
 
-use PoweredCache\Async\CachePreloader;
 use PoweredCache\Async\CachePurger;
 use PoweredCache\Async\DatabaseOptimizer;
 use PoweredCache\Config;
 use PoweredCache\Encryption;
-use PoweredCache\Preloader;
+use PoweredCache\SettingsManifest;
+use PoweredCache\SettingsRepository;
+use PoweredCache\SettingsSaveService;
 use function PoweredCache\Utils\is_dev_mode_active;
 use function PoweredCache\Utils\mask_string;
 use const PoweredCache\Constants\ALLOPTIONS_CRITICAL_THRESHOLD;
 use const PoweredCache\Constants\ALLOPTIONS_WARNING_THRESHOLD;
 use const PoweredCache\Constants\ICON_BASE64;
 use const PoweredCache\Constants\MENU_SLUG;
-use const PoweredCache\Constants\PURGE_CACHE_CRON_NAME;
 use const PoweredCache\Constants\PURGE_CACHE_PLUGIN_NOTICE_TRANSIENT;
-use const PoweredCache\Constants\SETTING_OPTION;
 use function PoweredCache\Utils\can_configure_htaccess;
 use function PoweredCache\Utils\can_configure_object_cache;
 use function PoweredCache\Utils\can_control_all_settings;
 use function PoweredCache\Utils\cdn_zones;
-use function PoweredCache\Utils\clean_site_cache_dir;
 use function PoweredCache\Utils\get_available_object_caches;
-use function PoweredCache\Utils\get_cache_dir;
+use function PoweredCache\Utils\get_decrypted_setting;
 use function PoweredCache\Utils\get_timeout_with_interval;
 use function PoweredCache\Utils\is_premium;
 use function PoweredCache\Utils\powered_cache_flush;
@@ -54,32 +52,19 @@ function setup() {
 	}
 
 	add_action( 'admin_notices', __NAMESPACE__ . '\\maybe_display_message' );
+	add_action( 'admin_head', __NAMESPACE__ . '\\admin_menu_icon_styles' );
+	add_action( 'network_admin_head', __NAMESPACE__ . '\\admin_menu_icon_styles' );
 
 	add_action( 'admin_init', __NAMESPACE__ . '\\process_form_submit' );
-	add_filter( 'admin_body_class', __NAMESPACE__ . '\\add_sui_admin_body_class' );
 	add_action( 'admin_bar_menu', __NAMESPACE__ . '\\admin_bar_menu', 999 );
 	add_action( 'admin_bar_menu', __NAMESPACE__ . '\\purge_all_admin_bar_menu' );
 	add_action( 'admin_post_powered_cache_purge_all_cache', __NAMESPACE__ . '\\purge_all_cache_action' );
 	add_action( 'admin_post_powered_cache_download_rewrite_settings', __NAMESPACE__ . '\\download_rewrite_config' );
-	add_action( 'wp_ajax_powered_cache_run_diagnostic', __NAMESPACE__ . '\\run_diagnostic' );
 	add_action( 'wp_ajax_powered_cache_check_alloptions', __NAMESPACE__ . '\\check_alloptions' );
 	add_action( 'admin_post_deactivate_plugin', __NAMESPACE__ . '\\deactivate_plugin' );
 	add_filter( 'plugin_action_links_' . plugin_basename( POWERED_CACHE_PLUGIN_FILE ), __NAMESPACE__ . '\\action_links' );
 	add_filter( 'network_admin_plugin_action_links_' . plugin_basename( POWERED_CACHE_PLUGIN_FILE ), __NAMESPACE__ . '\\action_links' );
-}
-
-/**
- * Add required class for shared UI
- *
- * @param string $classes css classes for admin area
- *
- * @return string
- * @see https://wpmudev.github.io/shared-ui/installation/
- */
-function add_sui_admin_body_class( $classes ) {
-	$classes .= ' sui-2-12-24 ';
-
-	return $classes;
+	add_filter( 'submenu_file', __NAMESPACE__ . '\\highlight_settings_section_submenu' );
 }
 
 /**
@@ -102,26 +87,123 @@ function admin_menu() {
 		$capability,
 		MENU_SLUG,
 		__NAMESPACE__ . '\settings_page',
-		ICON_BASE64
+		'none'
 	);
 
-	/**
-	 * Different name submenu item, url point same address with parent.
-	 */
+	$sections            = settings_submenu_sections();
+	$default_section_key = key( $sections );
+	$default_section     = current( $sections );
+
 	add_submenu_page(
 		MENU_SLUG,
 		esc_html__( 'Powered Cache Settings', 'powered-cache' ),
-		esc_html__( 'Settings', 'powered-cache' ),
+		esc_html( $default_section['label'] ),
 		$capability,
 		MENU_SLUG
 	);
+
+	foreach ( $sections as $section_key => $section ) {
+		if ( $default_section_key === $section_key ) {
+			continue;
+		}
+
+		add_submenu_page(
+			MENU_SLUG,
+			/* translators: %s: settings section label. */
+			sprintf( esc_html__( '%s Settings', 'powered-cache' ), esc_html( $section['label'] ) ),
+			esc_html( $section['label'] ),
+			$capability,
+			MENU_SLUG . '&section=' . rawurlencode( $section_key ),
+			__NAMESPACE__ . '\settings_page'
+		);
+	}
+}
+
+/**
+ * Prints admin menu icon styles.
+ *
+ * WordPress can color pseudo-element icons for active, hover, and inactive
+ * menu states. Rendering the SVG as a mask keeps the custom mark aligned with
+ * native admin menu icon behavior.
+ *
+ * @return void
+ */
+function admin_menu_icon_styles() {
+	?>
+	<style id="powered-cache-admin-menu-icon">
+		#adminmenu #toplevel_page_powered-cache .wp-menu-image::before {
+			background-color: currentColor;
+			content: "";
+			display: inline-block;
+			height: 20px;
+			margin: 0;
+			mask: url("<?php echo esc_attr( ICON_BASE64 ); ?>") center / 20px 20px no-repeat;
+			width: 20px;
+			-webkit-mask: url("<?php echo esc_attr( ICON_BASE64 ); ?>") center / 20px 20px no-repeat;
+		}
+	</style>
+	<?php
+}
+
+/**
+ * Return settings sections exposed as submenu deep links.
+ *
+ * @return array
+ */
+function settings_submenu_sections() {
+	$sections = SettingsManifest::sections();
+
+	uasort(
+		$sections,
+		function ( $first, $second ) {
+			return $first['order'] - $second['order'];
+		}
+	);
+
+	return $sections;
+}
+
+/**
+ * Return the default settings section key.
+ *
+ * @return string
+ */
+function default_settings_section_key() {
+	$sections = settings_submenu_sections();
+
+	return (string) key( $sections );
+}
+
+/**
+ * Highlight the submenu item matching the current settings section deep link.
+ *
+ * @param string $submenu_file Current submenu file.
+ *
+ * @return string
+ */
+function highlight_settings_section_submenu( $submenu_file ) {
+	if ( ! isset( $_GET['page'], $_GET['section'] ) || MENU_SLUG !== $_GET['page'] ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		return $submenu_file;
+	}
+
+	$section_key = sanitize_key( wp_unslash( $_GET['section'] ) ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+
+	if ( ! isset( settings_submenu_sections()[ $section_key ] ) ) {
+		return $submenu_file;
+	}
+
+	if ( default_settings_section_key() === $section_key ) {
+		return MENU_SLUG;
+	}
+
+	return MENU_SLUG . '&section=' . rawurlencode( $section_key );
 }
 
 /**
  * Main settings page of the plugin
  */
 function settings_page() {
-	include __DIR__ . '/partials/settings-page.php';
+	include __DIR__ . '/partials/settings-app.php';
 }
 
 /**
@@ -131,57 +213,53 @@ function settings_page() {
  */
 function process_form_submit() {
 
-	if ( POWERED_CACHE_IS_NETWORK && ! current_user_can( 'manage_network' ) ) {
-		return;
-	}
+	$capability = POWERED_CACHE_IS_NETWORK ? 'manage_network' : 'manage_options';
 
-	if ( ! current_user_can( 'manage_options' ) ) {
+	if ( ! current_user_can( $capability ) ) {
 		return;
 	}
 
 	$nonce = filter_input( INPUT_POST, 'powered_cache_settings_nonce', FILTER_SANITIZE_SPECIAL_CHARS );
 	if ( wp_verify_nonce( $nonce, 'powered_cache_update_settings' ) ) {
-		$action      = isset( $_POST['powered_cache_form_action'] ) ? sanitize_text_field( wp_unslash( $_POST['powered_cache_form_action'] ) ) : 'save_settings';
-		$old_options = \PoweredCache\Utils\get_settings();
-		$options     = sanitize_options( $_POST );
-		$options     = maybe_process_cloudflare_settings( $options );
+		$settings_repository = SettingsRepository::factory( POWERED_CACHE_IS_NETWORK );
+		$settings_service    = SettingsSaveService::factory( $settings_repository, POWERED_CACHE_IS_NETWORK );
+		$action              = isset( $_POST['powered_cache_form_action'] ) ? sanitize_text_field( wp_unslash( $_POST['powered_cache_form_action'] ) ) : '';
+		$supported_actions   = array(
+			'reset_settings',
+			'export_settings',
+			'import_settings',
+			'enable_dev_mode',
+			'disable_dev_mode',
+			'optimize_database',
+			'regenerate_configuration',
+			'save_settings_and_optimize',
+			'save_settings_and_clear_cache',
+			'save_settings',
+		);
+
+		if ( ! in_array( $action, $supported_actions, true ) ) {
+			return;
+		}
+
+		$old_options         = $settings_repository->all();
+		$options             = $old_options;
+		$should_save_options = true;
 
 		switch ( $action ) {
 			case 'reset_settings':
-				if ( POWERED_CACHE_IS_NETWORK ) {
-					delete_site_option( SETTING_OPTION );
-				} else {
-					delete_option( SETTING_OPTION );
-				}
+				$settings_repository->delete();
 
 				if ( 'off' !== $old_options['object_cache'] ) {
 					wp_cache_flush();
 				}
 
-				$options = \PoweredCache\Utils\get_settings();
+				$options = $settings_repository->all();
 
 				break;
 			case 'export_settings':
 				$filename = sprintf( 'powered-cache-settings-%s-%s.json', gmdate( 'Y-m-d' ), uniqid() );
-				if ( POWERED_CACHE_IS_NETWORK ) {
-					$options = get_site_option( SETTING_OPTION );
-				} else {
-					$options = get_option( SETTING_OPTION );
-				}
-
-				$sensitive_options = [
-					'cloudflare_email', // PII data
-					'cloudflare_api_key',
-					'cloudflare_api_token',
-				];
-
-				foreach ( $sensitive_options as $option_key ) {
-					if ( isset( $options[ $option_key ] ) ) {
-						$options[ $option_key ] = '';
-					}
-				}
-
-				$options = wp_json_encode( $options, JSON_PRETTY_PRINT );
+				$options  = SettingsRepository::export_payload( SettingsRepository::redact_sensitive( $settings_repository->all() ) );
+				$options  = wp_json_encode( $options, JSON_PRETTY_PRINT );
 
 				nocache_headers();
 				// phpcs:disable WordPress.PHP.NoSilencedErrors.Discouraged
@@ -196,8 +274,8 @@ function process_form_submit() {
 			case 'import_settings':
 				if ( $_FILES['import_file'] && ! empty( $_FILES['import_file']['tmp_name'] ) ) { // phpcs:ignore
 					$import_data     = file_get_contents( $_FILES['import_file']['tmp_name'] ); // phpcs:ignore
-					$import_settings = json_decode( $import_data, true );
-					$options         = sanitize_options( $import_settings );
+					$import_settings = SettingsRepository::settings_from_payload( json_decode( $import_data, true ) );
+					$options         = prepare_import_options( $settings_repository, $import_settings );
 				}
 				break;
 			case 'enable_dev_mode':
@@ -206,76 +284,33 @@ function process_form_submit() {
 			case 'disable_dev_mode':
 				$options['dev_mode'] = false;
 				break;
+			case 'optimize_database':
+				db_optimize( $old_options );
+				$should_save_options = false;
+				break;
+			case 'regenerate_configuration':
+				// Repair config files without touching settings, e.g. after another cache plugin removed WP_CACHE.
+				$problems            = Config::factory()->regenerate_configuration( $old_options, POWERED_CACHE_IS_NETWORK );
+				$action              = empty( $problems ) ? 'regenerate_configuration' : 'regenerate_configuration_failed';
+				$should_save_options = false;
+				break;
 			case 'save_settings_and_optimize':
+				$options = maybe_process_sensitive_settings( sanitize_options( $_POST ) );
 				db_optimize( $options );
 				break;
 			case 'save_settings_and_clear_cache':
+				$options = maybe_process_sensitive_settings( sanitize_options( $_POST ) );
 				purge_all_cache( $options );
 				break;
 			case 'save_settings':
 			default:
+				$options = maybe_process_sensitive_settings( sanitize_options( $_POST ) );
 				break;
 		}
 
-		if ( POWERED_CACHE_IS_NETWORK ) {
-			update_site_option( SETTING_OPTION, $options );
-		} else {
-			update_option( SETTING_OPTION, $options );
+		if ( $should_save_options ) {
+			$options = $settings_service->save( $options, $old_options );
 		}
-
-		Config::factory()->save_configuration( $options, POWERED_CACHE_IS_NETWORK );
-
-		// drop object cache on backend changes
-		if ( isset( $options['object_cache'] ) && $old_options['object_cache'] !== $options['object_cache'] ) {
-			wp_cache_flush();
-		}
-
-		// Flush cache when Dev Mode is turned OFF
-		if ( ! empty( $old_options['dev_mode'] ) && empty( $options['dev_mode'] ) ) {
-			wp_cache_flush();
-		}
-
-		// maybe cancel preloading process when it turned off
-		if ( $old_options['enable_cache_preload'] && ! $options['enable_cache_preload'] ) {
-			cancel_preloading();
-		}
-
-		// start the preloading process when it is turned on
-		if ( ! $old_options['enable_cache_preload'] && $options['enable_cache_preload'] ) {
-			start_preloading();
-		}
-
-		if ( $old_options['async_cache_cleaning'] && ! $options['async_cache_cleaning'] ) {
-			cancel_async_cache_cleaning();
-		}
-
-		// cleanup existing cache on toggling cache option
-		if ( $old_options['enable_page_cache'] && ! $options['enable_page_cache'] ) {
-			clean_site_cache_dir();
-		}
-
-		// cleanup existing cache due to optimized URL changes
-		if ( $old_options['rewrite_file_optimizer'] && ! $options['rewrite_file_optimizer'] ) {
-			clean_site_cache_dir();
-		}
-
-		if ( $old_options['cache_timeout'] !== $options['cache_timeout'] ) {
-			$timestamp = wp_next_scheduled( PURGE_CACHE_CRON_NAME );
-
-			wp_unschedule_event( $timestamp, PURGE_CACHE_CRON_NAME );
-		}
-
-		/**
-		 * Fires after saving configurations.
-		 *
-		 * @hook  powered_cache_settings_saved
-		 *
-		 * @param {array} $old_options Old settings.
-		 * @param {array} $options New settings.
-		 *
-		 * @since 1.0
-		 */
-		do_action( 'powered_cache_settings_saved', $old_options, $options );
 
 		$redirect_url = wp_get_referer();
 
@@ -293,6 +328,18 @@ function process_form_submit() {
 		wp_safe_redirect( esc_url_raw( $redirect_url ) );
 		exit;
 	}
+}
+
+/**
+ * Prepare imported settings without dropping legacy or extension-owned keys.
+ *
+ * @param SettingsRepository $settings_repository Settings repository.
+ * @param array              $import_settings Imported settings.
+ *
+ * @return array
+ */
+function prepare_import_options( SettingsRepository $settings_repository, array $import_settings ) {
+	return $settings_repository->sanitize( array_merge( $settings_repository->all(), $import_settings ) );
 }
 
 /**
@@ -332,6 +379,7 @@ function sanitize_options( $options ) {
 	$sanitized_options['combine_google_fonts']             = ! empty( $options['combine_google_fonts'] );
 	$sanitized_options['swap_google_fonts_display']        = ! empty( $options['swap_google_fonts_display'] );
 	$sanitized_options['use_bunny_fonts']                  = ! empty( $options['use_bunny_fonts'] );
+	$sanitized_options['self_host_google_fonts']           = ! empty( $options['self_host_google_fonts'] );
 	$sanitized_options['minify_css']                       = ! empty( $options['minify_css'] );
 	$sanitized_options['combine_css']                      = ! empty( $options['combine_css'] );
 	$sanitized_options['critical_css']                     = ! empty( $options['critical_css'] );
@@ -422,6 +470,7 @@ function sanitize_options( $options ) {
 	$sanitized_options['preload_sitemap']                = sanitize_textarea_field( $options['preload_sitemap'] );
 	$sanitized_options['prefetch_dns']                   = sanitize_textarea_field( $options['prefetch_dns'] );
 	$sanitized_options['preconnect_resource']            = sanitize_textarea_field( $options['preconnect_resource'] );
+	$sanitized_options['preload_fonts']                  = sanitize_textarea_field( $options['preload_fonts'] );
 	$sanitized_options['enable_lcp_optimization']        = ! empty( $options['enable_lcp_optimization'] );
 	$sanitized_options['prefetch_links']                 = ! empty( $options['prefetch_links'] );
 	$sanitized_options['db_cleanup_post_revisions']      = ! empty( $options['db_cleanup_post_revisions'] );
@@ -439,6 +488,9 @@ function sanitize_options( $options ) {
 	$sanitized_options['cloudflare_api_key']             = sanitize_text_field( $options['cloudflare_api_key'] );
 	$sanitized_options['cloudflare_api_token']           = sanitize_text_field( $options['cloudflare_api_token'] );
 	$sanitized_options['cloudflare_zone']                = sanitize_text_field( $options['cloudflare_zone'] );
+	$sanitized_options['enable_sucuri']                  = ! empty( $options['enable_sucuri'] );
+	$sanitized_options['sucuri_api_key']                 = sanitize_text_field( $options['sucuri_api_key'] );
+	$sanitized_options['sucuri_api_secret']              = sanitize_text_field( $options['sucuri_api_secret'] );
 	$sanitized_options['enable_heartbeat']               = ! empty( $options['enable_heartbeat'] );
 	$sanitized_options['heartbeat_dashboard_status']     = sanitize_text_field( $options['heartbeat_dashboard_status'] );
 	$sanitized_options['heartbeat_editor_status']        = sanitize_text_field( $options['heartbeat_editor_status'] );
@@ -524,8 +576,6 @@ function maybe_display_message() {
 		return;
 	}
 
-	$screen = get_current_screen();
-
 	$success_messages = [
 		'purge_image_optimizer_cache'   => esc_html__( 'Image optimizer cache purged successfully!', 'powered-cache' ),
 		'flush_page_cache_network'      => esc_html__( 'Page cache deleted for all websites!', 'powered-cache' ),
@@ -543,9 +593,12 @@ function maybe_display_message() {
 		'save_settings_and_optimize'    => esc_html__( 'Settings saved and database being optimized...', 'powered-cache' ),
 		'save_settings_and_clear_cache' => esc_html__( 'Settings have been successfully saved, and all cache has been cleared.', 'powered-cache' ),
 		'save_settings'                 => esc_html__( 'Settings saved.', 'powered-cache' ),
+		'optimize_database'             => esc_html__( 'Database cleanup has started in the background.', 'powered-cache' ),
+		'regenerate_configuration'      => esc_html__( 'Configuration files have been regenerated.', 'powered-cache' ),
 	];
 
 	if ( isset( $_GET['language'] ) ) {
+		/* translators: %s: language code. */
 		$success_messages['flush_lang_cache'] = sprintf( esc_html__( 'Page cache for %s language has been deleted!', 'powered-cache' ), esc_attr( urldecode_deep( $_GET['language'] ) ) ); // phpcs:ignore
 	}
 
@@ -559,28 +612,24 @@ function maybe_display_message() {
 		'start_preload_err_permission'            => esc_html__( 'You don\'t have permission to perform this action!', 'powered-cache' ),
 		'start_critical_err_permission'           => esc_html__( 'You don\'t have permission to perform this action!', 'powered-cache' ),
 		'start_ucss_err_permission'               => esc_html__( 'You don\'t have permission to perform this action!', 'powered-cache' ),
+		'start_critical_err_nonce'                => esc_html__( 'The Critical CSS action link has expired. Please try again.', 'powered-cache' ),
+		'start_ucss_err_nonce'                    => esc_html__( 'The Used CSS action link has expired. Please try again.', 'powered-cache' ),
 		'start_critical_err_license'              => esc_html__( 'Your license key does not seem valid. A valid license is required for the Critical CSS!', 'powered-cache' ),
 		'start_ucss_err_license'                  => esc_html__( 'Your license key does not seem valid. A valid license is required for removing unused CSS!', 'powered-cache' ),
 		'flush_cf_cache_failed'                   => esc_html__( 'Could not flush Cloudflare cache. Please make sure you entered the correct credentials and zone id!', 'powered-cache' ),
+		'regenerate_configuration_failed'         => sprintf(
+			/* translators: %s: WP_CACHE definition */
+			esc_html__( 'Some configuration files could not be updated. Make sure wp-config.php and the wp-content directory are writable, or add %s to wp-config.php manually.', 'powered-cache' ),
+			'<code>define( \'WP_CACHE\', true );</code>'
+		),
 	];
 
+	// The settings app has no settings_errors() area, so use standard admin notices on every screen.
 	if ( isset( $success_messages[ $_GET['pc_action'] ] ) ) {
-		if ( MENU_SLUG === $screen->parent_base ) { // display with shared-ui on plugin page
-			add_settings_error( $screen->parent_file, MENU_SLUG, $success_messages[ $_GET['pc_action'] ], 'success' ); // phpcs:ignore
-
-			return;
-		}
-
 		printf( '<div class="notice notice-success is-dismissible"><p>%s</p></div>', $success_messages[ $_GET['pc_action'] ] ); // phpcs:ignore
 	}
 
 	if ( isset( $err_messages[ $_GET['pc_action'] ] ) ) {
-		if ( MENU_SLUG === $screen->parent_base ) { // display with shared-ui on plugin page
-			add_settings_error( $screen->parent_file, MENU_SLUG, $err_messages[ $_GET['pc_action'] ], 'error' ); // phpcs:ignore
-
-			return;
-		}
-
 		printf( '<div class="notice notice-error is-dismissible"><p>%s</p></div>', $err_messages[ $_GET['pc_action'] ] ); // phpcs:ignore
 	}
 	// phpcs:enable WordPress.Security.NonceVerification.Recommended
@@ -744,152 +793,6 @@ function db_optimize( $options ) {
 }
 
 /**
- * Cancel preloading process on toggling preload option
- */
-function cancel_preloading() {
-	\PoweredCache\Utils\log( 'Cancel preload process - Settings toggle' );
-	$cache_preloader = CachePreloader::factory();
-	$cache_preloader->cancel_process();
-	$cache_preloader->delete_all();
-}
-
-/**
- * Kick-start preloading process
- *
- * @return void
- */
-function start_preloading() {
-	\PoweredCache\Utils\log( 'Enable Preloader - Settings toggle' );
-	Preloader::factory()->setup_preload_queue();
-	// kickstart the preloading process
-	Preloader::factory()->dispatch_preload_queue();
-}
-
-/**
- * Cancel async cache purging processes
- *
- * @since 2.3
- */
-function cancel_async_cache_cleaning() {
-	\PoweredCache\Utils\log( 'Cancel CachePurger process' );
-	$cache_preloader = CachePurger::factory();
-	$cache_preloader->cancel_process();
-}
-
-
-/**
- * Perform diagnostic checks
- */
-function run_diagnostic() {
-	global $is_apache;
-
-	$nonce = isset( $_POST['nonce'] ) ? sanitize_text_field( wp_unslash( $_POST['nonce'] ) ) : '';
-
-	if ( wp_verify_nonce( $nonce, 'powered_cache_run_diagnostic' ) ) {
-		$settings = \PoweredCache\Utils\get_settings();
-		$checks   = array();
-
-		// check config file
-		$config_file        = Config::factory()->find_wp_config_file();
-		$config_file_status = is_writeable( $config_file );
-
-		if ( $config_file_status ) {
-			$config_file_desc = esc_html__( 'wp-config.php is writable.', 'powered-cache' );
-		} else {
-			$config_file_desc = sprintf( __( 'wp-config.php is not writable. Please make sure the file writable or you can manually define %s constant.', 'powered-cache' ), '<code>WP_CACHE</code>' );
-		}
-
-		$checks[] = array(
-			'check'       => 'config',
-			'status'      => $config_file_status,
-			'description' => $config_file_desc,
-		);
-
-		// check cache directory
-		$cache_dir        = get_cache_dir();
-		$cache_dir_status = false;
-		if ( ! file_exists( $cache_dir ) ) {
-			$cache_dir_desc = sprintf( __( 'Cache directory %s is not exist!', 'powered-cache' ), '<code>' . $cache_dir . '</code>' );
-		} elseif ( ! is_writeable( $cache_dir ) ) {
-			$cache_dir_desc = sprintf( __( 'Cache directory %s is not writeable!', 'powered-cache' ), '<code>' . $cache_dir . '</code>' );
-		} else {
-			$cache_dir_status = true;
-			$cache_dir_desc   = sprintf( __( 'Cache directory %s exist and writable!', 'powered-cache' ), '<code>' . $cache_dir . '</code>' );
-		}
-
-		$checks[] = array(
-			'check'       => 'cache-dir',
-			'status'      => $cache_dir_status,
-			'description' => $cache_dir_desc,
-		);
-
-		// check .htaccess file
-		if ( $is_apache && $settings['auto_configure_htaccess'] ) {
-			$htaccess_file        = get_home_path() . '.htaccess';
-			$htaccess_file_status = false;
-			if ( ! file_exists( $htaccess_file ) ) {
-				$htaccess_file_desc = sprintf( __( '.htaccess file %s is not exist!', 'powered-cache' ), '<code>' . $htaccess_file . '</code>' );
-			} elseif ( ! is_writeable( $htaccess_file ) ) {
-				$htaccess_file_desc = sprintf( __( '.htaccess file %s is not writeable!', 'powered-cache' ), '<code>' . $htaccess_file . '</code>' );
-			} else {
-				$htaccess_file_status = true;
-				$htaccess_file_desc   = sprintf( __( '.htaccess file %s exist and writable!', 'powered-cache' ), '<code>' . $htaccess_file . '</code>' );
-			}
-
-			$checks[] = array(
-				'check'       => 'htaccess',
-				'status'      => $htaccess_file_status,
-				'description' => $htaccess_file_desc,
-			);
-		}
-
-		// check page cache
-		if ( $settings['enable_page_cache'] ) {
-			$advanced_cache_file        = untrailingslashit( WP_CONTENT_DIR ) . '/advanced-cache.php';
-			$advanced_cache_file_status = false;
-			if ( ! file_exists( $advanced_cache_file ) ) {
-				$advanced_cache_file_desc = sprintf( __( 'Required file for the page caching %s is not exist!', 'powered-cache' ), '<code>' . $advanced_cache_file . '</code>' );
-			} elseif ( ! is_writeable( $advanced_cache_file ) ) {
-				$advanced_cache_file_desc = sprintf( __( 'Required file for the page caching %s is not writeable!', 'powered-cache' ), '<code>' . $advanced_cache_file . '</code>' );
-			} else {
-				$advanced_cache_file_status = true;
-				$advanced_cache_file_desc   = sprintf( __( 'Required file for the page caching %s exist and writable!', 'powered-cache' ), '<code>' . $advanced_cache_file . '</code>' );
-			}
-
-			$checks[] = array(
-				'check'       => 'advanced-cache',
-				'status'      => $advanced_cache_file_status,
-				'description' => $advanced_cache_file_desc,
-			);
-		}
-
-		// check object cache
-		if ( 'off' !== $settings['object_cache'] ) {
-			$object_cache_file        = untrailingslashit( WP_CONTENT_DIR ) . '/object-cache.php';
-			$object_cache_file_status = false;
-			if ( ! file_exists( $object_cache_file ) ) {
-				$object_cache_file_desc = sprintf( __( 'Required file for the object caching %s is not exist!', 'powered-cache' ), '<code>' . $object_cache_file . '</code>' );
-			} elseif ( ! is_writeable( $object_cache_file ) ) {
-				$object_cache_file_desc = sprintf( __( 'Required file for the object caching %s is not writeable!', 'powered-cache' ), '<code>' . $object_cache_file . '</code>' );
-			} else {
-				$object_cache_file_status = true;
-				$object_cache_file_desc   = sprintf( __( 'Required file for the object caching %s exist and writable!', 'powered-cache' ), '<code>' . $object_cache_file . '</code>' );
-			}
-
-			$checks[] = array(
-				'check'       => 'object-cache',
-				'status'      => $object_cache_file_status,
-				'description' => $object_cache_file_desc,
-			);
-		}
-
-		wp_send_json_success( $checks );
-	}
-
-	wp_send_json_error( [ esc_html__( 'Invalid request', 'powered-cache' ) ] );
-}
-
-/**
  * Check alloptions size like performance lab does.
  * It's critical to know this before enabling memcached based persistent object cache backends.
  * When alloptions size is too big (1mb in this case), it will cause performance degradation instead of improvement.
@@ -973,7 +876,7 @@ function deactivate_plugin() {
 function action_links( $actions ) {
 
 	$settings_url      = POWERED_CACHE_IS_NETWORK ? network_admin_url( 'admin.php?page=powered-cache' ) : admin_url( 'admin.php?page=powered-cache' );
-	$powered_cache_url = 'https://poweredcache.com/?utm_source=wp_admin&utm_medium=plugin&utm_campaign=plugin_action_links';
+	$powered_cache_url = 'https://poweredcache.com/pricing/?utm_source=wp_admin&utm_medium=plugin&utm_campaign=plugin_action_links';
 
 	$actions['powered_settings'] = sprintf( '<a href="%s">%s</a>', esc_url( $settings_url ), esc_html__( 'Settings', 'powered-cache' ) );
 
@@ -986,6 +889,19 @@ function action_links( $actions ) {
 
 /**
  * Conditionally process Cloudflare API key and token settings based on the form input.
+ *
+ * @param array $options The form options submitted by the user.
+ *
+ * @return array Updated options with processed sensitive settings.
+ */
+function maybe_process_sensitive_settings( $options ) {
+	$options = maybe_process_cloudflare_settings( $options );
+
+	return maybe_process_sucuri_settings( $options );
+}
+
+/**
+ * Process Cloudflare settings to handle masked values and encryption.
  *
  * @param array $options The form options submitted by the user.
  *
@@ -1022,6 +938,46 @@ function maybe_process_cloudflare_settings( $options ) {
 
 	if ( defined( 'POWERED_CACHE_CF_API_TOKEN' ) && POWERED_CACHE_CF_API_TOKEN ) {
 		$options['cloudflare_api_token'] = '';
+	}
+
+	return $options;
+}
+
+/**
+ * Process Sucuri settings to handle masked values and encryption.
+ *
+ * @param array $options The form options submitted by the user.
+ *
+ * @return array Updated options with processed Sucuri settings.
+ */
+function maybe_process_sucuri_settings( $options ) {
+	$prev_api_key    = get_decrypted_setting( 'sucuri_api_key' );
+	$prev_api_secret = get_decrypted_setting( 'sucuri_api_secret' );
+
+	if ( isset( $options['sucuri_api_key'] ) && mask_string( $prev_api_key, UNMASK_CHARACTER_LENGTH ) === $options['sucuri_api_key'] ) {
+		$options['sucuri_api_key'] = $prev_api_key;
+	}
+
+	if ( isset( $options['sucuri_api_secret'] ) && mask_string( $prev_api_secret, UNMASK_CHARACTER_LENGTH ) === $options['sucuri_api_secret'] ) {
+		$options['sucuri_api_secret'] = $prev_api_secret;
+	}
+
+	$encryption = new Encryption();
+
+	if ( ! empty( $options['sucuri_api_key'] ) ) {
+		$options['sucuri_api_key'] = $encryption->encrypt( $options['sucuri_api_key'] );
+	}
+
+	if ( ! empty( $options['sucuri_api_secret'] ) ) {
+		$options['sucuri_api_secret'] = $encryption->encrypt( $options['sucuri_api_secret'] );
+	}
+
+	if ( defined( 'POWERED_CACHE_SUCURI_API_KEY' ) && POWERED_CACHE_SUCURI_API_KEY ) {
+		$options['sucuri_api_key'] = '';
+	}
+
+	if ( defined( 'POWERED_CACHE_SUCURI_API_SECRET' ) && POWERED_CACHE_SUCURI_API_SECRET ) {
+		$options['sucuri_api_secret'] = '';
 	}
 
 	return $options;

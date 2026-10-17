@@ -1,9 +1,9 @@
 === Powered Cache – Caching and Optimization for WordPress – Easily Improve PageSpeed & Web Vitals Score ===
 Contributors:  poweredcache, wphandle, skopco, m_uysl
 Tags: cache, web vitals, performance, page speed, optimize
-Requires at least:  5.7
+Requires at least:  6.5
 Tested up to:  7.1
-Stable tag:  3.7.3
+Stable tag:  4.0
 License: GPLv2 (or later)
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 Donate link: https://poweredcache.com/donate/
@@ -170,6 +170,31 @@ Yes, it’s compatible with PHP 8+
 
 
 == Changelog ==
+
+= 4.0 (October 17, 2026) =
+- [Added] A redesigned React-based settings experience with dedicated sections, direct links, contextual documentation, and accessible controls.
+- [Added] Site-aware recommended defaults and an Optimization Advisor that adapts guidance to the active hosting environment, plugins, and site configuration.
+- [Added] Action Scheduler as the foundation for reliable cache purging, preloading, database cleanup, and CSS optimization jobs.
+- [Added] Environment and plugin compatibility safeguards with support for remotely refreshed rule definitions.
+- [Added] Improved CDN zone management for assigning different hostnames to specific asset types.
+- [Added] Sucuri cache integration and expanded external cache compatibility guidance.
+- [Added] Wildcard (`*`) support in exclusion rules, including Never Cache URLs, file optimization, lazy load, and CDN exclusions. Re-save settings once after upgrading so existing page cache rules use the new matching.
+- [Added] Manual database cleanup from the Tools section.
+- [Added] A "Fix configuration" action in admin notices, the settings check, and Tools that rewrites `WP_CACHE`, `advanced-cache.php`, and `object-cache.php` from the saved settings, for example after another cache plugin was removed.
+- [Added] An admin notice when Powered Cache Premium is older than 4.0.
+- [Improved] Upgrades from 3.x now preserve existing settings while migrating data and removing retired background-processing jobs.
+- [Improved] Lazy loading now handles dynamically inserted content and background images more reliably.
+- [Improved] Local Google Fonts caching with safer requests, temporary failure caching, and broader stylesheet URL support.
+- [Improved] Object cache choices are limited to drivers supported by the current PHP environment.
+- [Improved] Sensitive settings, imports, REST updates, and administrative actions are handled more securely.
+- [Fixed] Compatibility notices no longer report inactive parent settings or empty CDN zone placeholders as problems.
+- [Fixed] Malformed cache exclusion lines no longer disable otherwise valid cookie, user-agent, or URL rules. Lines that are not valid regular expressions are matched as plain text.
+- [Fixed] Exclusion rules copied from URLs, such as `app.js?ver=2`, now match their exact text.
+- [Fixed] Database table optimization on MySQL 8. Optimization is now limited to WordPress tables.
+- [Fixed] Rejected user agents in `.htaccess` rules now match anywhere in the user agent, consistent with nginx and the page cache drop-in.
+- [Fixed] Confirmation and error messages for cache purge, reset, import, and other tools are shown again on the settings page.
+- [Changed] The minimum supported WordPress version is now 6.5.
+- [Read the Powered Cache 4.0 announcement](https://poweredcache.com/blog/powered-cache-4-0/)
 
 = 3.7.3 (April 22, 2026) =
 - [Fixed] Regex warnings in page cache drop-in.
@@ -381,6 +406,10 @@ Yes, it’s compatible with PHP 8+
 Detailed changelog located in [changelog page](https://poweredcache.com/changelog)
 
 == Upgrade notice ==
+
+= 4.0 =
+ - Major update with a new settings experience and Action Scheduler based background processing. Update Powered Cache and Powered Cache Premium together.
+ - Exclusion rules now support `*` wildcards. Re-save settings once after upgrading so existing page cache rules use the new matching.
 
 = 3.3.2 =
  - Contains a bug fix related to CDN integration. If you enabled CDN integration, please [search-replace](https://developer.wordpress.org/cli/commands/search-replace/) command to update your CDN hostname(s) with the original URL in the database.

@@ -136,6 +136,168 @@ class Helper {
 	}
 
 	/**
+	 * Whether an exclusion line uses wildcard syntax rather than regex syntax.
+	 *
+	 * @param string $pattern Pattern as entered by the user.
+	 *
+	 * @return bool True when the line contains `*` and no regex-only characters.
+	 * @see   Helper::normalize_exclusion_pattern()
+	 * @since 4.0
+	 */
+	public static function is_wildcard_exclusion_pattern( $pattern ) {
+		$pattern = (string) $pattern;
+
+		return false !== strpos( $pattern, '*' ) && ! preg_match( '/[()\[\]{}|^$+\\\\]/', $pattern );
+	}
+
+	/**
+	 * Convert one exclusion line into a regex fragment.
+	 *
+	 * Exclusion lines are written in three styles, and all of them should match
+	 * what the user typed:
+	 *
+	 * - Wildcards such as `*elementor*` or `/?preview=*`: used when the line has a
+	 *   `*` and none of the regex-only characters ( ) [ ] { } | ^ $ + \
+	 *   `*` matches any sequence and everything else, including `.` and `?`, is
+	 *   literal. A `.*` written by regex users is kept as "any sequence".
+	 * - Regular expressions such as `/product/(.*)`: kept as they are. When the
+	 *   regex does not match its own text, the exact text is accepted as well.
+	 *   That way a literal entry such as `app.js?ver=2`, where `?` would
+	 *   otherwise act as a quantifier, still matches the URL it was copied from.
+	 * - Lines that are not valid regex, such as `hero-(image`: matched as plain
+	 *   text instead of breaking the combined pattern.
+	 *
+	 * The result has no delimiters. It is safe inside `#(...)#` for "contains"
+	 * checks and inside `#^(...)$#` for the anchored Never Cache URL check.
+	 *
+	 * @param string $pattern Pattern as entered by the user.
+	 *
+	 * @return string Regex fragment, or an empty string for an empty line.
+	 * @since 4.0
+	 */
+	public static function normalize_exclusion_pattern( $pattern ) {
+		$pattern = trim( (string) $pattern );
+
+		if ( '' === $pattern ) {
+			return '';
+		}
+
+		if ( self::is_wildcard_exclusion_pattern( $pattern ) ) {
+			$pattern = str_replace( '.*', '*', $pattern );
+			$pattern = preg_replace( '/\*+/', '*', $pattern );
+
+			return str_replace( '\*', '.*', preg_quote( $pattern, '#' ) );
+		}
+
+		if ( ! self::is_regex_fragment( $pattern ) ) {
+			return preg_quote( $pattern, '#' );
+		}
+
+		// Most regex lines already match their own text, e.g. "jquery.min.js" or "/product/(.*)".
+		if ( 1 === preg_match( '#^(?:' . $pattern . ')$#', $pattern ) ) {
+			return $pattern;
+		}
+
+		return $pattern . '|' . preg_quote( $pattern, '#' );
+	}
+
+	/**
+	 * Whether an exclusion line works the way it is written.
+	 *
+	 * True for wildcard lines and for lines that compile as a regex fragment.
+	 * Other lines still match as plain text (see normalize_exclusion_pattern()),
+	 * so this is only used to tell users that regex syntax was not applied.
+	 *
+	 * @param string $pattern Pattern as entered by the user.
+	 *
+	 * @return bool
+	 * @since 4.0
+	 */
+	public static function is_valid_exclusion_pattern( $pattern ) {
+		$pattern = trim( (string) $pattern );
+
+		return self::is_wildcard_exclusion_pattern( $pattern ) || self::is_regex_fragment( $pattern );
+	}
+
+	/**
+	 * Whether a fragment compiles when wrapped as `#(fragment)#`.
+	 *
+	 * @param string $fragment Regex fragment without delimiters.
+	 *
+	 * @return bool
+	 */
+	private static function is_regex_fragment( $fragment ) {
+		static $results = array();
+
+		if ( ! isset( $results[ $fragment ] ) ) {
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- The warning is the signal we are testing for.
+			$results[ $fragment ] = false !== @preg_match( '#(' . $fragment . ')#', '' );
+		}
+
+		return $results[ $fragment ];
+	}
+
+	/**
+	 * Normalize exclusion lines into unique regex fragments.
+	 *
+	 * @param array $patterns Patterns as entered by the user, usually one per settings line.
+	 *
+	 * @return string[] Regex fragments without delimiters. Empty lines are dropped.
+	 * @see   Helper::normalize_exclusion_pattern()
+	 * @since 4.0
+	 */
+	public static function normalize_exclusion_patterns( $patterns ) {
+		$fragments = array();
+
+		foreach ( (array) $patterns as $pattern ) {
+			$fragment = self::normalize_exclusion_pattern( $pattern );
+
+			if ( '' !== $fragment ) {
+				$fragments[] = $fragment;
+			}
+		}
+
+		return array_values( array_unique( $fragments ) );
+	}
+
+	/**
+	 * Build one regex that matches any of the given exclusion patterns.
+	 *
+	 * Each line is normalized first, so a malformed line cannot break the rest of
+	 * the list. An empty list returns an empty string instead of `#()#`, which
+	 * would match every subject.
+	 *
+	 * @param array $patterns Pattern fragments, usually one per settings line.
+	 *
+	 * @return string Complete regex including delimiters, or an empty string when the list is empty.
+	 * @since 4.0
+	 */
+	public static function build_exclusion_regex( $patterns ) {
+		$fragments = self::normalize_exclusion_patterns( $patterns );
+
+		if ( empty( $fragments ) ) {
+			return '';
+		}
+
+		return '#(' . implode( '|', $fragments ) . ')#';
+	}
+
+	/**
+	 * Whether the subject matches any of the given exclusion patterns.
+	 *
+	 * @param array  $patterns Pattern fragments.
+	 * @param string $subject  URL or HTML tag to test.
+	 *
+	 * @return bool
+	 * @since 4.0
+	 */
+	public static function matches_exclusion( $patterns, $subject ) {
+		$regex = self::build_exclusion_regex( $patterns );
+
+		return '' !== $regex && 1 === preg_match( $regex, (string) $subject );
+	}
+
+	/**
 	 * Check if the given SRC excluded
 	 *
 	 * @param string $src URL
@@ -143,14 +305,7 @@ class Helper {
 	 * @return bool
 	 */
 	public static function is_excluded_js( $src ) {
-		$excluded_files = self::get_excluded_js();
-		$excluded_files = implode( '|', $excluded_files );
-
-		if ( ! empty( $excluded_files ) && preg_match( '#(' . $excluded_files . ')#', $src ) ) {
-			return true;
-		}
-
-		return false;
+		return self::matches_exclusion( self::get_excluded_js(), $src );
 	}
 
 	/**
@@ -161,14 +316,7 @@ class Helper {
 	 * @return bool
 	 */
 	public static function is_excluded_css( $src ) {
-		$excluded_files = self::get_excluded_css();
-		$excluded_files = implode( '|', $excluded_files );
-
-		if ( ! empty( $excluded_files ) && preg_match( '#(' . $excluded_files . ')#', $src ) ) {
-			return true;
-		}
-
-		return false;
+		return self::matches_exclusion( self::get_excluded_css(), $src );
 	}
 
 	/**
@@ -179,18 +327,11 @@ class Helper {
 	 * @return bool
 	 */
 	public static function is_defer_excluded( $tag ) {
-		$excluded_files = self::get_defer_exclusions();
-		$excluded_files = implode( '|', $excluded_files );
-
 		if ( false !== stripos( $tag, 'data-no-defer' ) ) {
 			return true;
 		}
 
-		if ( ! empty( $excluded_files ) && preg_match( '#(' . $excluded_files . ')#', $tag ) ) {
-			return true;
-		}
-
-		return false;
+		return self::matches_exclusion( self::get_defer_exclusions(), $tag );
 	}
 
 	/**
@@ -201,18 +342,11 @@ class Helper {
 	 * @return bool
 	 */
 	public static function is_delay_excluded( $tag ) {
-		$excluded_files = self::get_delay_exclusions();
-		$excluded_files = implode( '|', $excluded_files );
-
 		if ( false !== stripos( $tag, 'data-no-delay' ) ) {
 			return true;
 		}
 
-		if ( ! empty( $excluded_files ) && preg_match( '#(' . $excluded_files . ')#', $tag ) ) {
-			return true;
-		}
-
-		return false;
+		return self::matches_exclusion( self::get_delay_exclusions(), $tag );
 	}
 
 	/**
@@ -247,9 +381,6 @@ class Helper {
 	public static function get_delay_exclusions() {
 		$settings       = \PoweredCache\Utils\get_settings();
 		$excluded_files = preg_split( '#(\r\n|\n|\r)#', $settings['js_delay_exclusions'], - 1, PREG_SPLIT_NO_EMPTY );
-
-		$excluded_files[] = 'wp-includes/js/dist/interactivity.min.js';
-		$excluded_files[] = 'wp-includes/blocks/image/view.min.js'; // lightbox doesnt work in delayed mode
 
 		/**
 		 * Filter the delay exclusions

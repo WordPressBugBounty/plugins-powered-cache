@@ -1,6 +1,6 @@
 <?php
 /**
- * Background process for cache preloading
+ * Action Scheduler process for cache preloading.
  *
  * @package PoweredCache
  */
@@ -10,12 +10,11 @@ namespace PoweredCache\Async;
 use PoweredCache\Preloader;
 use function PoweredCache\Utils\detect_cpu_cores;
 use function PoweredCache\Utils\is_url_cached;
-use \Powered_Cache_WP_Background_Process as Powered_Cache_WP_Background_Process;
 
 /**
  * Class CachePreloader
  */
-class CachePreloader extends Powered_Cache_WP_Background_Process {
+class CachePreloader extends ActionSchedulerProcess {
 
 	/**
 	 * Plugin settings
@@ -55,14 +54,20 @@ class CachePreloader extends Powered_Cache_WP_Background_Process {
 	 * @return mixed
 	 */
 	protected function task( $item ) {
+		$this->settings = \PoweredCache\Utils\get_settings();
+
+		if ( empty( $this->settings['enable_cache_preload'] ) || empty( $this->settings['enable_page_cache'] ) ) {
+			\PoweredCache\Utils\log( 'Preload task skipped because page cache or cache preload is disabled.' );
+			return false;
+		}
+
 		// Stop early if system load is too high
 		if ( ! $this->should_continue() ) {
 			\PoweredCache\Utils\log( 'Preload task aborted early due to system load' );
 			return $item;
 		}
 
-		$this->settings = \PoweredCache\Utils\get_settings();
-		$delay          = absint( $this->settings['preload_request_interval'] ) * 1000000; // convert to microseconds
+		$delay = absint( $this->settings['preload_request_interval'] ) * 1000000; // convert to microseconds
 
 		\PoweredCache\Utils\log( sprintf( 'Preloading..: %s', $item ) );
 
@@ -99,32 +104,7 @@ class CachePreloader extends Powered_Cache_WP_Background_Process {
 	}
 
 	/**
-	 * Sometimes canceling a process is glitchy
-	 * Try to cancel all items in the queue up to $max_attempt
-	 */
-	public function cancel_process() {
-		$max_attempt = 5;
-		$cancelled   = 0;
-		while ( ! parent::is_queue_empty() ) {
-			if ( $cancelled >= $max_attempt ) {
-				break;
-			}
-			parent::cancel();
-			$cancelled ++;
-		}
-	}
-
-	/**
-	 * Whether the process running or not
-	 *
-	 * @return bool
-	 */
-	public function is_process_running() { // phpcs:ignore Generic.CodeAnalysis.UselessOverridingMethod.Found
-		return parent::is_processing();
-	}
-
-	/**
-	 * Determine if the background process should continue.
+	 * Determine if the preload queue should continue.
 	 * Stops the process if server load is too high or spikes suddenly.
 	 *
 	 * @return bool

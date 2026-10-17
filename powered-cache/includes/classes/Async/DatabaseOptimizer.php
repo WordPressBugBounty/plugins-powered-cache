@@ -8,7 +8,6 @@
 namespace PoweredCache\Async;
 
 use const PoweredCache\Constants\DB_CLEANUP_COUNT_CACHE_KEY;
-use \Powered_Cache_WP_Background_Process as Powered_Cache_WP_Background_Process;
 
 // phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery
 // phpcs:disable WordPress.DB.DirectDatabaseQuery.NoCaching
@@ -17,7 +16,7 @@ use \Powered_Cache_WP_Background_Process as Powered_Cache_WP_Background_Process;
 /**
  * Class DatabaseOptimizer
  */
-class DatabaseOptimizer extends Powered_Cache_WP_Background_Process {
+class DatabaseOptimizer extends ActionSchedulerProcess {
 
 	/**
 	 * string
@@ -79,7 +78,6 @@ class DatabaseOptimizer extends Powered_Cache_WP_Background_Process {
 					$db_cleanup_trashed_comments   += $wpdb->get_var( "SELECT count(comment_ID) FROM $wpdb->comments WHERE (comment_approved = 'trash' OR comment_approved = 'post-trashed')" );
 					$db_cleanup_expired_transients += $wpdb->get_var( "SELECT count(option_name) FROM {$wpdb->options} WHERE option_name LIKE '\_transient\_timeout\__%%' AND option_value < UNIX_TIMESTAMP()" );
 					$db_cleanup_all_transients     += $wpdb->get_var( "SELECT count(option_name) FROM $wpdb->options WHERE option_name LIKE '%_transient_%'" );
-					$db_cleanup_optimize_tables    += $wpdb->get_var( $wpdb->prepare( "SELECT count(*) FROM information_schema.tables WHERE table_schema = %s and Engine <> 'InnoDB' and data_free > 0", DB_NAME ) );
 					restore_current_blog();
 				}
 			} else {
@@ -90,8 +88,10 @@ class DatabaseOptimizer extends Powered_Cache_WP_Background_Process {
 				$db_cleanup_trashed_comments   = $wpdb->get_var( "SELECT count(comment_ID) FROM $wpdb->comments WHERE (comment_approved = 'trash' OR comment_approved = 'post-trashed')" );
 				$db_cleanup_expired_transients = $wpdb->get_var( "SELECT count(option_name) FROM {$wpdb->options} WHERE option_name LIKE '\_transient\_timeout\__%%' AND option_value < UNIX_TIMESTAMP()" );
 				$db_cleanup_all_transients     = $wpdb->get_var( "SELECT count(option_name) FROM $wpdb->options WHERE option_name LIKE '%_transient_%'" );
-				$db_cleanup_optimize_tables    = $wpdb->get_var( $wpdb->prepare( "SELECT count(*) FROM information_schema.tables WHERE table_schema = %s and Engine <> 'InnoDB' and data_free > 0", DB_NAME ) );
 			}
+
+			// Tables are shared by every site of a network, so count them only once.
+			$db_cleanup_optimize_tables = count( self::get_fragmented_tables() );
 
 			$count = [
 				'db_cleanup_post_revisions'     => $db_cleanup_post_revisions,
@@ -114,6 +114,36 @@ class DatabaseOptimizer extends Powered_Cache_WP_Background_Process {
 		return $count;
 	}
 
+
+	/**
+	 * Get fragmented tables that can be reclaimed with OPTIMIZE TABLE.
+	 *
+	 * Only non-InnoDB tables with free space are returned; InnoDB tables are rebuilt
+	 * by OPTIMIZE TABLE, which is slow and rarely useful. The lookup is limited to the
+	 * WordPress base prefix so tables of other applications sharing the database are
+	 * left alone. The base prefix also covers every site of a multisite network.
+	 *
+	 * The table name is read positionally with get_col() because information_schema
+	 * returns upper-case column names on MySQL 8 (TABLE_NAME), but lower-case ones
+	 * on older MySQL and MariaDB versions.
+	 *
+	 * @since 4.0
+	 *
+	 * @return string[] Table names.
+	 */
+	public static function get_fragmented_tables() {
+		global $wpdb;
+
+		$tables = $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT table_name FROM information_schema.tables WHERE table_schema = %s AND table_name LIKE %s AND engine <> 'InnoDB' AND data_free > 0",
+				DB_NAME,
+				$wpdb->esc_like( $wpdb->base_prefix ) . '%'
+			)
+		);
+
+		return array_values( array_filter( array_map( 'strval', (array) $tables ) ) );
+	}
 
 	/**
 	 * Perform DB cleanup tasks.
@@ -169,13 +199,8 @@ class DatabaseOptimizer extends Powered_Cache_WP_Background_Process {
 				}
 				break;
 			case 'db_cleanup_expired_transients':
-				$query = $wpdb->get_col( "SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE '\_transient\_timeout\__%%' AND option_value < UNIX_TIMESTAMP()" );
-				if ( $query ) {
-					foreach ( $query as $transient ) {
-						$key = str_replace( '_transient_timeout_', '', $transient );
-						delete_transient( $key );
-					}
-				}
+				// Force database cleanup even when a persistent object cache is active.
+				delete_expired_transients( true );
 				break;
 			case 'db_cleanup_all_transients':
 				$query = $wpdb->get_col( "SELECT option_name FROM $wpdb->options WHERE option_name LIKE '%_transient_%'" );
@@ -210,34 +235,18 @@ class DatabaseOptimizer extends Powered_Cache_WP_Background_Process {
 				}
 				break;
 			case 'db_cleanup_optimize_tables':
-				$query = $wpdb->get_results( $wpdb->prepare( "SELECT table_name, data_free FROM information_schema.tables WHERE table_schema = %s and Engine <> 'InnoDB' and data_free > 0", DB_NAME ) );
-				if ( $query ) {
-					foreach ( $query as $table ) {
-						if ( ! empty( $table->table_name ) ) {
-							$wpdb->query( 'OPTIMIZE TABLE `' . esc_sql( $table->table_name ) . '`' ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-						}
-					}
+				// Network tables share one base prefix, so the main site optimizes them once for every site.
+				if ( is_multisite() && ! is_main_site() ) {
+					break;
+				}
+
+				foreach ( self::get_fragmented_tables() as $table_name ) {
+					$wpdb->query( 'OPTIMIZE TABLE `' . esc_sql( $table_name ) . '`' ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 				}
 				break;
 		}
 
 		return false;
-	}
-
-	/**
-	 * Sometimes canceling a process is glitchy
-	 * Try to cancel all items in the queue up to $max_attempt
-	 */
-	public function cancel_process() {
-		$max_attempt = 5;
-		$cancelled   = 0;
-		while ( ! parent::is_queue_empty() ) {
-			if ( $cancelled >= $max_attempt ) {
-				break;
-			}
-			parent::cancel();
-			$cancelled ++;
-		}
 	}
 
 	/**

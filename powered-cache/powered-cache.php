@@ -3,8 +3,8 @@
  * Plugin Name:       Powered Cache
  * Plugin URI:        https://poweredcache.com
  * Description:       Powered Cache is the most powerful caching and performance suite for WordPress, designed to easily improve your PageSpeed and Web Vitals Score.
- * Version:           3.7.3
- * Requires at least: 5.7
+ * Version:           4.0
+ * Requires at least: 6.5
  * Requires PHP:      7.4
  * Author:            Powered Cache
  * Author URI:        https://poweredcache.com
@@ -25,8 +25,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Useful global constants.
-define( 'POWERED_CACHE_VERSION', '3.7.3' );
-define( 'POWERED_CACHE_DB_VERSION', '3.4' );
+define( 'POWERED_CACHE_VERSION', '4.0' );
+define( 'POWERED_CACHE_DB_VERSION', '4.0' );
 define( 'POWERED_CACHE_PLUGIN_FILE', __FILE__ );
 define( 'POWERED_CACHE_URL', plugin_dir_url( __FILE__ ) );
 define( 'POWERED_CACHE_PATH', plugin_dir_path( __FILE__ ) );
@@ -49,8 +49,7 @@ if ( file_exists( POWERED_CACHE_PATH . 'vendor/autoload.php' ) ) {
 }
 
 // load packages
-require_once POWERED_CACHE_PACKAGE_DIR . 'deliciousbrains/wp-background-processing/classes/wp-async-request.php';
-require_once POWERED_CACHE_PACKAGE_DIR . 'deliciousbrains/wp-background-processing/classes/wp-background-process.php';
+require_once POWERED_CACHE_PACKAGE_DIR . 'woocommerce/action-scheduler/action-scheduler.php';
 
 /**
  * PSR-4-ish autoloading
@@ -82,6 +81,9 @@ spl_autoload_register(
 		}
 	}
 );
+
+// Keep pre-4.0 Premium releases loadable while sites complete a staggered update.
+require_once POWERED_CACHE_COMPAT_DIR . 'legacy-async.php';
 
 // Include files.
 require_once POWERED_CACHE_INC . 'constants.php';

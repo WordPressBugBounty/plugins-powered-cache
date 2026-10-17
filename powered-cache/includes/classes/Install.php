@@ -99,6 +99,7 @@ class Install {
 			$this->upgrade_32( true );
 			$this->upgrade_33( true );
 			$this->upgrade_34( true );
+			$this->upgrade_40( true );
 
 			\PoweredCache\Utils\log( sprintf( '[Networkwide] Upgrade DB version: %s', POWERED_CACHE_DB_VERSION ) );
 			update_site_option( DB_VERSION_OPTION_NAME, POWERED_CACHE_DB_VERSION );
@@ -116,6 +117,7 @@ class Install {
 			$this->upgrade_32();
 			$this->upgrade_33();
 			$this->upgrade_34();
+			$this->upgrade_40();
 
 			update_option( DB_VERSION_OPTION_NAME, POWERED_CACHE_DB_VERSION );
 		}
@@ -144,13 +146,8 @@ class Install {
 		$settings['ignored_query_strings'] = $settings['accepted_query_strings'];
 		unset( $settings['accepted_query_strings'] );
 
-		if ( $network_wide ) {
-			update_site_option( SETTING_OPTION, $settings );
-		} else {
-			update_option( SETTING_OPTION, $settings );
-		}
+		$settings = $this->save_settings( $settings, $network_wide );
 
-		Config::factory()->save_configuration( $settings, $network_wide );
 		\PoweredCache\Utils\log( 'Upgraded to version 3.0' );
 	}
 
@@ -184,13 +181,8 @@ class Install {
 			unset( $settings['js_execution_optimized_only'] );
 		}
 
-		if ( $network_wide ) {
-			update_site_option( SETTING_OPTION, $settings );
-		} else {
-			update_option( SETTING_OPTION, $settings );
-		}
+		$settings = $this->save_settings( $settings, $network_wide );
 
-		Config::factory()->save_configuration( $settings, $network_wide );
 		\PoweredCache\Utils\log( 'Upgraded to version 3.2' );
 	}
 
@@ -214,13 +206,7 @@ class Install {
 			$settings['rewrite_file_optimizer'] = false;
 		}
 
-		if ( $network_wide ) {
-			update_site_option( SETTING_OPTION, $settings );
-		} else {
-			update_option( SETTING_OPTION, $settings );
-		}
-
-		Config::factory()->save_configuration( $settings, $network_wide );
+		$settings = $this->save_settings( $settings, $network_wide );
 
 		if ( $settings['auto_configure_htaccess'] && $settings['rewrite_file_optimizer'] ) {
 			if ( $network_wide ) {
@@ -258,14 +244,72 @@ class Install {
 			$settings['cloudflare_api_token'] = $encryption->encrypt( $settings['cloudflare_api_token'] );
 		}
 
-		if ( $network_wide ) {
-			update_site_option( SETTING_OPTION, $settings );
-		} else {
-			update_option( SETTING_OPTION, $settings );
+		$settings = $this->save_settings( $settings, $network_wide );
+
+		\PoweredCache\Utils\log( 'Upgraded to version 3.4' );
+	}
+
+	/**
+	 * Upgrade routine for version 4.0.
+	 *
+	 * @param bool $network_wide Whether plugin activated network-wide or not.
+	 *
+	 * @return void
+	 */
+	public function upgrade_40( $network_wide = false ) {
+		$current_version = $network_wide ? get_site_option( DB_VERSION_OPTION_NAME ) : get_option( DB_VERSION_OPTION_NAME );
+		if ( ! version_compare( $current_version, '4.0', '<' ) ) {
+			return;
 		}
 
-		Config::factory()->save_configuration( $settings, $network_wide );
-		\PoweredCache\Utils\log( 'Upgraded to version 3.4' );
+		$this->cleanup_legacy_async_jobs();
+
+		$settings = $network_wide ? get_site_option( SETTING_OPTION, array() ) : get_option( SETTING_OPTION, array() );
+
+		if ( ! is_array( $settings ) || ! SettingsRepository::has_legacy_settings( $settings ) ) {
+			return;
+		}
+
+		$this->save_settings( SettingsRepository::migrate_legacy_settings( $settings ), $network_wide );
+
+		\PoweredCache\Utils\log( 'Upgraded to version 4.0' );
+	}
+
+	/**
+	 * Remove queues and cron events left by the retired background processor.
+	 *
+	 * @return void
+	 */
+	protected function cleanup_legacy_async_jobs() {
+		global $wpdb;
+
+		$identifiers = array(
+			'wp_powered_cache_preload',
+			'wp_powered_cache_purger',
+			'wp_powered_cache_db_optimizer',
+			'wp_powered_cache_critical_css',
+			'wp_powered_cache_ucss',
+			'wp_powered_cache_sitemap_preload',
+		);
+
+		foreach ( $identifiers as $identifier ) {
+			delete_site_option( $identifier . '_status' );
+			delete_site_transient( $identifier . '_process_lock' );
+			wp_clear_scheduled_hook( $identifier . '_cron' );
+
+			$batch_pattern = $wpdb->esc_like( $identifier . '_batch_' ) . '%';
+			if ( is_multisite() ) {
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				$batch_keys = $wpdb->get_col( $wpdb->prepare( "SELECT meta_key FROM {$wpdb->sitemeta} WHERE meta_key LIKE %s AND site_id = %d", $batch_pattern, get_current_network_id() ) );
+			} else {
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				$batch_keys = $wpdb->get_col( $wpdb->prepare( "SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s", $batch_pattern ) );
+			}
+
+			foreach ( $batch_keys as $batch_key ) {
+				delete_site_option( $batch_key );
+			}
+		}
 	}
 
 	/**
@@ -407,8 +451,7 @@ class Install {
 				$migrated_options['js_execution_method'] = $extension_settings['minifier']['js_execution'];
 			}
 
-			update_option( SETTING_OPTION, $migrated_options );
-			Config::factory()->save_configuration( $migrated_options ); // make it current
+			$migrated_options = $this->save_settings( $migrated_options ); // make it current
 
 			\PoweredCache\Utils\log( 'Upgraded from version 1.x' );
 
@@ -419,6 +462,23 @@ class Install {
 		}
 	}
 
+	/**
+	 * Save settings through the repository and refresh generated configuration.
+	 *
+	 * @param array $settings Settings payload.
+	 * @param bool  $network_wide Whether settings should use network storage.
+	 *
+	 * @return array Saved settings.
+	 */
+	protected function save_settings( array $settings, $network_wide = false ) {
+		$settings_repository = SettingsRepository::factory( $network_wide );
+
+		$settings_repository->save( $settings );
+		$settings = $settings_repository->all();
+
+		Config::factory()->save_configuration( $settings, $network_wide );
+
+		return $settings;
+	}
 
 }
-

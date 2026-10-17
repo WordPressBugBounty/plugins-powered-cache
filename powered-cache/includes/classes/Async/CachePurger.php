@@ -1,13 +1,12 @@
 <?php
 /**
- * Background process for cache purging
+ * Action Scheduler process for cache purging.
  *
  * @package PoweredCache
  */
 
 namespace PoweredCache\Async;
 
-use \Powered_Cache_WP_Background_Process as Powered_Cache_WP_Background_Process;
 use function PoweredCache\Utils\clean_page_cache_dir;
 use function PoweredCache\Utils\clean_site_cache_dir;
 use function PoweredCache\Utils\delete_page_cache;
@@ -16,7 +15,10 @@ use function PoweredCache\Utils\powered_cache_flush;
 /**
  * Class CachePurger
  */
-class CachePurger extends Powered_Cache_WP_Background_Process {
+class CachePurger extends ActionSchedulerProcess {
+
+	const ACTION_SCHEDULER_HOOK  = 'powered_cache_action_scheduler_cache_purge';
+	const ACTION_SCHEDULER_GROUP = 'powered-cache';
 
 	/**
 	 * Plugin settings
@@ -30,7 +32,7 @@ class CachePurger extends Powered_Cache_WP_Background_Process {
 	 *
 	 * @var $action
 	 */
-	protected $action = 'powered_cache_purger';
+	protected $action = self::ACTION_SCHEDULER_HOOK;
 
 	/**
 	 * Task
@@ -45,7 +47,7 @@ class CachePurger extends Powered_Cache_WP_Background_Process {
 		$this->settings = \PoweredCache\Utils\get_settings();
 
 		if ( empty( $item['call'] ) ) {
-			return;
+			return false;
 		}
 
 		\PoweredCache\Utils\log( sprintf( 'Call: %s', $item['call'] ) );
@@ -67,7 +69,7 @@ class CachePurger extends Powered_Cache_WP_Background_Process {
 
 				break;
 			case 'delete_page_cache':
-				$urls = $item['urls'];
+				$urls = (array) $item['urls'];
 				if ( ! empty( $urls ) ) {
 					foreach ( $urls as $url ) {
 						\PoweredCache\Utils\log( sprintf( 'delete_page_cache - URL: %s', $url ) );
@@ -80,6 +82,31 @@ class CachePurger extends Powered_Cache_WP_Background_Process {
 		return false;
 	}
 
+	/**
+	 * Dispatch queued cache purge items.
+	 *
+	 * Cache invalidation must not be dropped when Action Scheduler is not ready
+	 * or cannot persist an action. Process any undispatched items immediately.
+	 *
+	 * @return bool
+	 */
+	public function dispatch() {
+		$dispatched = parent::dispatch();
+
+		if ( $dispatched || empty( $this->data ) ) {
+			return $dispatched;
+		}
+
+		$items      = $this->data;
+		$this->data = array();
+
+		foreach ( $items as $item ) {
+			$this->task( $item );
+		}
+
+		return true;
+	}
+
 
 	/**
 	 * Complete
@@ -90,31 +117,6 @@ class CachePurger extends Powered_Cache_WP_Background_Process {
 	protected function complete() { // phpcs:ignore Generic.CodeAnalysis.UselessOverridingMethod.Found
 		\PoweredCache\Utils\log( 'Async cache purge has been completed!' );
 		parent::complete();
-	}
-
-	/**
-	 * Sometimes canceling a process is glitchy
-	 * Try to cancel all items in the queue up to $max_attempt
-	 */
-	public function cancel_process() {
-		$max_attempt = 5;
-		$cancelled   = 0;
-		while ( ! parent::is_queue_empty() ) {
-			if ( $cancelled >= $max_attempt ) {
-				break;
-			}
-			parent::cancel();
-			$cancelled ++;
-		}
-	}
-
-	/**
-	 * Whether the process running or not
-	 *
-	 * @return bool
-	 */
-	public function is_process_running() { // phpcs:ignore Generic.CodeAnalysis.UselessOverridingMethod.Found
-		return parent::is_processing();
 	}
 
 	/**
