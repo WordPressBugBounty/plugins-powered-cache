@@ -1,5 +1,5 @@
 const { __, _n, sprintf } = wp.i18n;
-const { createRoot, render, useCallback, useEffect, useMemo, useState } = wp.element;
+const { createRoot, render, useCallback, useEffect, useMemo, useRef, useState } = wp.element;
 const {
 	Button,
 	Modal,
@@ -28,6 +28,17 @@ if (appConfig.restNonce && apiFetch.createNonceMiddleware) {
 const route = (path) => `/${appConfig.namespace || 'powered-cache/v1'}${path}`;
 
 const sectionParam = 'section';
+
+const databaseCleanupSettingKeys = [
+	'db_cleanup_post_revisions',
+	'db_cleanup_auto_drafts',
+	'db_cleanup_trashed_posts',
+	'db_cleanup_spam_comments',
+	'db_cleanup_trashed_comments',
+	'db_cleanup_expired_transients',
+	'db_cleanup_all_transients',
+	'db_cleanup_optimize_tables',
+];
 
 /**
  * Build a readable fallback label.
@@ -1566,7 +1577,7 @@ const CdnHostnamesControl = ({ disabled, field, settings, onChange }) => {
 	);
 };
 
-const SettingsField = ({ field, issues = [], settings, onChange }) => {
+const SettingsField = ({ field, issues = [], sensitiveSettings = {}, settings, onChange }) => {
 	if (field.control === 'hidden') {
 		return null;
 	}
@@ -1582,6 +1593,28 @@ const SettingsField = ({ field, issues = [], settings, onChange }) => {
 	const value = settings[field.key];
 	const fieldId = `powered-cache-setting-${field.key}`;
 	const descriptionId = `${fieldId}-description`;
+	const sensitiveStatusId = `${fieldId}-saved-status`;
+	const hasSavedSensitiveValue = field.sensitive && !!sensitiveSettings[field.key];
+	const isSensitiveValueMarkedForClear = field.sensitive && value === null;
+	const hasSensitiveReplacement =
+		field.sensitive && typeof value === 'string' && value.length > 0;
+	let sensitiveStatus = '';
+
+	if (hasSavedSensitiveValue) {
+		if (isSensitiveValueMarkedForClear) {
+			sensitiveStatus = __('The saved value will be cleared when you save.', 'powered-cache');
+		} else if (hasSensitiveReplacement) {
+			sensitiveStatus = __(
+				'A new value will replace the saved value when you save.',
+				'powered-cache',
+			);
+		} else {
+			sensitiveStatus = __(
+				'Saved value. It is hidden and will remain unchanged unless you replace or clear it.',
+				'powered-cache',
+			);
+		}
+	}
 
 	if (isLocked) {
 		return <LockedField field={field} issues={issues} />;
@@ -1712,20 +1745,48 @@ const SettingsField = ({ field, issues = [], settings, onChange }) => {
 				<div className="pc-settings-sensitive-control">
 					<TextControl
 						{...controlProps}
-						aria-describedby={descriptionId}
+						aria-describedby={
+							sensitiveStatus
+								? `${descriptionId} ${sensitiveStatusId}`
+								: descriptionId
+						}
 						autoComplete="off"
 						label={field.label}
 						onChange={updateValue}
+						placeholder={
+							hasSavedSensitiveValue && !isSensitiveValueMarkedForClear
+								? __('Enter a new value to replace it', 'powered-cache')
+								: field.placeholder || ''
+						}
+						type={field.input_type || 'text'}
 						value={displayValue(value, field)}
 					/>
-					<Button
-						disabled={!isDependencyMet}
-						onClick={() => onChange(field.key, null)}
-						type="button"
-						variant="link"
-					>
-						{__('Clear saved value', 'powered-cache')}
-					</Button>
+					{sensitiveStatus && (
+						<p
+							className={`pc-settings-sensitive-control__status${
+								isSensitiveValueMarkedForClear
+									? ' pc-settings-sensitive-control__status--warning'
+									: ''
+							}`}
+							id={sensitiveStatusId}
+						>
+							{sensitiveStatus}
+						</p>
+					)}
+					{hasSavedSensitiveValue && (
+						<Button
+							disabled={!isDependencyMet}
+							onClick={() =>
+								onChange(field.key, isSensitiveValueMarkedForClear ? '' : null)
+							}
+							type="button"
+							variant="link"
+						>
+							{isSensitiveValueMarkedForClear
+								? __('Keep saved value', 'powered-cache')
+								: __('Clear saved value', 'powered-cache')}
+						</Button>
+					)}
 				</div>
 			) : (
 				<TextControl
@@ -1756,7 +1817,14 @@ const SettingsField = ({ field, issues = [], settings, onChange }) => {
 	);
 };
 
-const SettingsGroup = ({ groupName, fields, issuesBySetting, settings, onChange }) => (
+const SettingsGroup = ({
+	groupName,
+	fields,
+	issuesBySetting,
+	sensitiveSettings,
+	settings,
+	onChange,
+}) => (
 	<div className="pc-settings-group">
 		<h3>{groupName}</h3>
 		<div className="pc-settings-group__body">
@@ -1766,6 +1834,7 @@ const SettingsGroup = ({ groupName, fields, issuesBySetting, settings, onChange 
 					issues={issuesBySetting[field.key] || []}
 					key={field.key}
 					onChange={onChange}
+					sensitiveSettings={sensitiveSettings}
 					settings={settings}
 				/>
 			))}
@@ -1777,7 +1846,9 @@ const SettingsSection = ({
 	sectionKey,
 	section,
 	fields,
+	footer = null,
 	issuesBySetting = {},
+	sensitiveSettings,
 	settings,
 	onChange,
 }) => {
@@ -1836,10 +1907,12 @@ const SettingsSection = ({
 						issuesBySetting={issuesBySetting}
 						key={groupName}
 						onChange={onChange}
+						sensitiveSettings={sensitiveSettings}
 						settings={settings}
 					/>
 				))}
 			</div>
+			{footer}
 		</section>
 	);
 };
@@ -1927,6 +2000,63 @@ const LicenseSection = ({ section, premiumInfo }) => {
 				</div>
 			</div>
 		</section>
+	);
+};
+
+const DatabaseCleanupPanel = ({ hasSelectedTasks, isDirty, isSaving, onSave }) => {
+	const formRef = useRef(null);
+	const [isStarting, setIsStarting] = useState(false);
+	const formUrl = appConfig.settingsFormUrl || window.location.href;
+	const nonce = appConfig.settingsNonce || '';
+
+	const runCleanup = () => {
+		setIsStarting(true);
+
+		const saveRequest = isDirty ? onSave() : Promise.resolve();
+
+		saveRequest
+			.then(() => {
+				if (formRef.current) {
+					formRef.current.submit();
+				}
+			})
+			.catch(() => {
+				setIsStarting(false);
+			});
+	};
+
+	return (
+		<div className="pc-settings-section-action">
+			<div className="pc-settings-section-action__body">
+				<strong>{__('Run Database Cleanup', 'powered-cache')}</strong>
+				<p>
+					{hasSelectedTasks
+						? __(
+								'Start the selected cleanup tasks once in the background. Scheduled cleanup is a separate Premium feature.',
+								'powered-cache',
+							)
+						: __(
+								'Select at least one cleanup task above before starting a database cleanup.',
+								'powered-cache',
+							)}
+				</p>
+			</div>
+			<form action={formUrl} method="post" ref={formRef}>
+				<input name="powered_cache_settings_nonce" type="hidden" value={nonce} />
+				<input name="powered_cache_form_action" type="hidden" value="optimize_database" />
+				<Button
+					disabled={!hasSelectedTasks || isSaving || isStarting}
+					isBusy={isStarting}
+					onClick={runCleanup}
+					type="button"
+					variant="primary"
+				>
+					{isDirty
+						? __('Save & Run Cleanup', 'powered-cache')
+						: __('Run Cleanup Now', 'powered-cache')}
+				</Button>
+			</form>
+		</div>
 	);
 };
 
@@ -2025,29 +2155,6 @@ const SettingsToolsActions = () => {
 					</p>
 				</div>
 				<RegenerateConfigurationForm />
-			</div>
-
-			<div className="pc-settings-tool-card">
-				<div className="pc-settings-tool-card__body">
-					<strong>{__('Optimize Database', 'powered-cache')}</strong>
-					<p>
-						{__(
-							'Run the cleanup tasks selected in Database settings.',
-							'powered-cache',
-						)}
-					</p>
-				</div>
-				<form action={formUrl} method="post">
-					<input name="powered_cache_settings_nonce" type="hidden" value={nonce} />
-					<Button
-						name="powered_cache_form_action"
-						type="submit"
-						value="optimize_database"
-						variant="secondary"
-					>
-						{__('Run Cleanup', 'powered-cache')}
-					</Button>
-				</form>
 			</div>
 
 			<div className="pc-settings-tool-card pc-settings-tool-card--danger">
@@ -2155,6 +2262,7 @@ const SettingsApp = () => {
 	const [manifest, setManifest] = useState(null);
 	const [settings, setSettings] = useState({});
 	const [initialSettings, setInitialSettings] = useState({});
+	const [sensitiveSettings, setSensitiveSettings] = useState({});
 	const [validation, setValidation] = useState(null);
 	const [systemStatus, setSystemStatus] = useState(null);
 	const [setupProfile, setSetupProfile] = useState(null);
@@ -2178,6 +2286,7 @@ const SettingsApp = () => {
 				setManifest(manifestResponse);
 				setSettings(stateResponse.settings || {});
 				setInitialSettings(stateResponse.settings || {});
+				setSensitiveSettings(stateResponse.sensitive_settings || {});
 				setValidation(stateResponse.validation || null);
 				setSystemStatus(stateResponse.system_status || null);
 				setSetupProfile(stateResponse.setup_profile || null);
@@ -2421,11 +2530,11 @@ const SettingsApp = () => {
 			.catch(() => {});
 	};
 
-	const saveSettings = () => {
+	const persistSettings = () => {
 		setIsSaving(true);
 		setNotice(null);
 
-		apiFetch({
+		return apiFetch({
 			path: route('/settings'),
 			method: 'POST',
 			data: {
@@ -2437,6 +2546,7 @@ const SettingsApp = () => {
 
 				setSettings(nextSettings);
 				setInitialSettings(nextSettings);
+				setSensitiveSettings(response.sensitive_settings || {});
 				setValidation(response.validation || null);
 				setSystemStatus(response.system_status || null);
 				setSetupProfile(response.setup_profile || null);
@@ -2447,15 +2557,21 @@ const SettingsApp = () => {
 
 				refreshCssOptimizationStatus();
 			})
-			.catch(() => {
+			.catch((error) => {
 				setNotice({
 					status: 'error',
 					message: __('Settings could not be saved.', 'powered-cache'),
 				});
+
+				throw error;
 			})
 			.finally(() => {
 				setIsSaving(false);
 			});
+	};
+
+	const saveSettings = () => {
+		persistSettings().catch(() => {});
 	};
 
 	const applyRecommendedSetup = () => {
@@ -2484,6 +2600,7 @@ const SettingsApp = () => {
 
 				setSettings(nextSettings);
 				setInitialSettings(nextSettings);
+				setSensitiveSettings(response.sensitive_settings || {});
 				setValidation(response.validation || null);
 				setSystemStatus(response.system_status || null);
 				setSetupProfile(response.setup_profile || null);
@@ -2676,6 +2793,9 @@ const SettingsApp = () => {
 		settings.enable_cache_preload,
 	].filter(Boolean).length;
 	const isAdvisorSection = activeSection === 'advisor';
+	const hasSelectedDatabaseCleanupTasks = databaseCleanupSettingKeys.some(
+		(key) => !!settings[key],
+	);
 	let mainSection = (
 		<>
 			<SettingsSection
@@ -2684,7 +2804,18 @@ const SettingsApp = () => {
 				onChange={updateSetting}
 				section={activeSectionData}
 				sectionKey={activeSection}
+				sensitiveSettings={sensitiveSettings}
 				settings={settings}
+				footer={
+					activeSection === 'database' ? (
+						<DatabaseCleanupPanel
+							hasSelectedTasks={hasSelectedDatabaseCleanupTasks}
+							isDirty={isDirty}
+							isSaving={isSaving}
+							onSave={persistSettings}
+						/>
+					) : null
+				}
 			/>
 			{activeSection === 'misc' && <SettingsToolsActions />}
 		</>
