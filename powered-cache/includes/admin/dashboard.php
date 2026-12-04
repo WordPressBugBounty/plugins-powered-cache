@@ -466,13 +466,24 @@ function sanitize_options( $options ) {
 	$sanitized_options['preload_public_posts']           = ! empty( $options['preload_public_posts'] );
 	$sanitized_options['preload_public_tax']             = ! empty( $options['preload_public_tax'] );
 	$sanitized_options['enable_sitemap_preload']         = ! empty( $options['enable_sitemap_preload'] );
-	$sanitized_options['preload_request_interval']       = absint( $options['preload_request_interval'] );
+	if ( isset( $options['preload_speed'] ) && is_string( $options['preload_speed'] ) ) {
+		$sanitized_options['preload_speed'] = sanitize_key( $options['preload_speed'] );
+	}
+	if ( isset( $options['preload_request_interval'] ) ) {
+		$sanitized_options['preload_request_interval'] = absint( $options['preload_request_interval'] );
+	}
+	if ( isset( $options['preload_additional_urls'] ) && is_string( $options['preload_additional_urls'] ) ) {
+		$sanitized_options['preload_additional_urls'] = trim( wp_strip_all_tags( $options['preload_additional_urls'] ) );
+	}
 	$sanitized_options['preload_sitemap']                = sanitize_textarea_field( $options['preload_sitemap'] );
 	$sanitized_options['prefetch_dns']                   = sanitize_textarea_field( $options['prefetch_dns'] );
 	$sanitized_options['preconnect_resource']            = sanitize_textarea_field( $options['preconnect_resource'] );
 	$sanitized_options['preload_fonts']                  = sanitize_textarea_field( $options['preload_fonts'] );
 	$sanitized_options['enable_lcp_optimization']        = ! empty( $options['enable_lcp_optimization'] );
 	$sanitized_options['prefetch_links']                 = ! empty( $options['prefetch_links'] );
+	if ( isset( $options['prefetch_links_mode'] ) && is_string( $options['prefetch_links_mode'] ) ) {
+		$sanitized_options['prefetch_links_mode'] = sanitize_key( $options['prefetch_links_mode'] );
+	}
 	$sanitized_options['db_cleanup_post_revisions']      = ! empty( $options['db_cleanup_post_revisions'] );
 	$sanitized_options['db_cleanup_auto_drafts']         = ! empty( $options['db_cleanup_auto_drafts'] );
 	$sanitized_options['db_cleanup_trashed_posts']       = ! empty( $options['db_cleanup_trashed_posts'] );
@@ -582,7 +593,7 @@ function maybe_display_message() {
 		'flush_page_cache'              => esc_html__( 'Page cache deleted successfully!', 'powered-cache' ),
 		'flush_object_cache'            => esc_html__( 'Object cache deleted successfully!', 'powered-cache' ),
 		'flush_all_cache'               => esc_html__( 'All cached items flushed successfully!', 'powered-cache' ),
-		'start_preload'                 => esc_html__( 'The cache preloading has been initialized!', 'powered-cache' ),
+		'start_preload'                 => esc_html__( 'Cache preloading has been queued and will run in the background.', 'powered-cache' ),
 		'generate_critical'             => esc_html__( 'The Critical CSS generation process has been initialized!', 'powered-cache' ),
 		'generate_critical_network'     => esc_html__( 'The Critical CSS generation process has been initialized for all sites! This might take a while, depending on the network size.', 'powered-cache' ),
 		'generate_ucss'                 => esc_html__( 'The UCSS generation process has been initialized!', 'powered-cache' ),
@@ -610,6 +621,7 @@ function maybe_display_message() {
 		'flush_object_cache_err_permission'       => esc_html__( 'You don\'t have permission to perform this action!', 'powered-cache' ),
 		'flush_all_cache_err_permission'          => esc_html__( 'You don\'t have permission to perform this action!', 'powered-cache' ),
 		'start_preload_err_permission'            => esc_html__( 'You don\'t have permission to perform this action!', 'powered-cache' ),
+		'start_preload_err_queue'                 => esc_html__( 'Could not queue cache preloading. Please try again.', 'powered-cache' ),
 		'start_critical_err_permission'           => esc_html__( 'You don\'t have permission to perform this action!', 'powered-cache' ),
 		'start_ucss_err_permission'               => esc_html__( 'You don\'t have permission to perform this action!', 'powered-cache' ),
 		'start_critical_err_nonce'                => esc_html__( 'The Critical CSS action link has expired. Please try again.', 'powered-cache' ),
@@ -712,7 +724,7 @@ function purge_all_cache( $settings = array() ) {
 		$cache_purger->push_to_queue( [ 'call' => 'powered_cache_flush' ] );
 		$cache_purger->save()->dispatch();
 	} else {
-		powered_cache_flush();// cleans object cache + page cache dir
+		powered_cache_flush( true );
 	}
 
 	/**

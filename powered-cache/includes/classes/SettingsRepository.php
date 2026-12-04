@@ -160,6 +160,12 @@ class SettingsRepository {
 			$settings['combine_js'] = false;
 		}
 
+		// 4.1 added preload speeds. Existing sites keep their 4.0 pace: the 2-second default is Gentle, and other intervals stay as a custom speed.
+		if ( $settings && ! isset( $settings['preload_speed'] ) ) {
+			$interval                  = $settings['preload_request_interval'] ?? 2;
+			$settings['preload_speed'] = is_numeric( $interval ) && 2 !== (int) $interval ? 'custom' : 'gentle';
+		}
+
 		return $settings;
 	}
 
@@ -366,8 +372,17 @@ class SettingsRepository {
 				}
 
 				return $value;
+			case SettingsSchema::SANITIZE_URL_LINES:
+				if ( ! is_string( $value ) || '' === $value ) {
+					return '';
+				}
+				return trim( wp_strip_all_tags( $value ) );
+
 			case SettingsSchema::SANITIZE_TEXTAREA:
 				return $this->sanitize_textarea( $value );
+			case SettingsSchema::SANITIZE_TIME:
+				$value = $this->sanitize_text( $value );
+				return preg_match( '/\A(?:[01][0-9]|2[0-3]):[0-5][0-9]\z/', $value ) ? $value : $field['default'];
 			case SettingsSchema::SANITIZE_CSS:
 				$value = is_scalar( $value ) ? (string) $value : '';
 

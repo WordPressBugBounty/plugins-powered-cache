@@ -7,6 +7,7 @@
 
 namespace PoweredCache\Utils;
 
+use PoweredCache\AdvancedCache;
 use PoweredCache\Encryption;
 use PoweredCache\SettingsRepository;
 use RecursiveDirectoryIterator;
@@ -574,6 +575,48 @@ function mobile_prefixes() {
 
 
 /**
+ * Collect the URLs that belong to a post itself.
+ *
+ * @param int $post_id Post ID.
+ * @return array
+ */
+function get_post_cache_urls( $post_id ) {
+	$permalink = get_permalink( $post_id );
+	if ( ! $permalink ) {
+		return [];
+	}
+
+	$urls             = [ $permalink ];
+	$post_type        = get_post_type( $post_id );
+	$post_type_object = get_post_type_object( $post_type );
+	if ( ! empty( $post_type_object->show_in_rest ) ) {
+		$post_type_base = $post_type_object->rest_base ? $post_type_object->rest_base : $post_type_object->name;
+		$urls[] = get_rest_url() . 'wp/v2/' . $post_type_base . '/' . $post_id . '/';
+	} elseif ( in_array( $post_type, [ 'post', 'page' ], true ) ) {
+		$urls[] = get_rest_url() . 'wp/v2/' . $post_type . 's/' . $post_id . '/';
+	}
+
+	if ( function_exists( 'amp_get_permalink' ) ) {
+		$urls[] = amp_get_permalink( $post_id );
+	}
+	if ( defined( 'AMPFORWP_AMP_QUERY_VAR' ) ) {
+		$urls[] = $permalink . 'amp/';
+	}
+	if ( 'post' === $post_type ) {
+		$urls[] = get_post_comments_feed_link( $post_id );
+	}
+
+	if ( 'trash' === get_post_status( $post_id ) ) {
+		$trash_permalink = str_replace( '__trashed', '', $permalink );
+		$urls[] = $trash_permalink;
+		$urls[] = $trash_permalink . 'feed/';
+	}
+
+	return array_values( array_filter( $urls ) );
+}
+
+
+/**
  * Collect post related urls
  *
  * @param int $post_id Post ID
@@ -595,39 +638,11 @@ function get_post_related_urls( $post_id ) {
 
 	$related_urls = [];
 
-	if ( false !== get_permalink( $post_id ) && in_array( $post_status, $valid_post_statuses, true ) && ! in_array( $post_type, $excluded_post_types, true ) ) {
-		// Add the post URL.
-		$related_urls[] = get_permalink( $post_id );
+	if ( in_array( $post_status, $valid_post_statuses, true ) && ! in_array( $post_type, $excluded_post_types, true ) ) {
+		$related_urls = get_post_cache_urls( $post_id );
+	}
 
-		// Add REST API URL if applicable.
-		if ( $rest_api_route ) {
-			$post_type_object = get_post_type_object( $post_type );
-			if ( ! empty( $post_type_object->show_in_rest ) ) {
-				$post_type_base = $post_type_object->rest_base ? $post_type_object->rest_base : $post_type_object->name;
-				$related_urls[] = get_rest_url() . $rest_api_route . '/' . $post_type_base . '/' . $post_id . '/';
-			} elseif ( in_array( $post_type, [ 'post', 'page' ], true ) ) {
-				$related_urls[] = get_rest_url() . $rest_api_route . '/' . $post_type . 's/' . $post_id . '/';
-			}
-		}
-
-		// Add AMP URL if AMP plugin is active.
-		if ( function_exists( 'amp_get_permalink' ) ) {
-			$related_urls[] = amp_get_permalink( $post_id );
-		}
-
-		// Regular AMP url for posts if ant of the following are active:
-		// https://wordpress.org/plugins/accelerated-mobile-pages/
-		if ( defined( 'AMPFORWP_AMP_QUERY_VAR' ) ) {
-			$related_urls[] = get_permalink( $post_id ) . 'amp/';
-		}
-
-		// Handle trashed post URLs.
-		if ( 'trash' === $post_status ) {
-			$trash_permalink = str_replace( '__trashed', '', get_permalink( $post_id ) );
-			$related_urls[]  = $trash_permalink;
-			$related_urls[]  = $trash_permalink . 'feed/';
-		}
-
+	if ( $related_urls ) {
 		$taxonomies = get_object_taxonomies( get_post_type( $post_id ), 'objects' );
 
 		// Purge terms associated with the post.
@@ -660,7 +675,7 @@ function get_post_related_urls( $post_id ) {
 				$ancestors = (array) get_ancestors( $term->term_id, $taxonomy->name );
 				foreach ( $ancestors as $ancestor ) {
 					$ancestor_object = get_term( $ancestor, $taxonomy->name );
-					if ( ! is_a( $ancestor, '\WP_Term' ) ) {
+					if ( ! ( $ancestor_object instanceof \WP_Term ) ) {
 						continue;
 					}
 
@@ -692,7 +707,6 @@ function get_post_related_urls( $post_id ) {
 				get_bloginfo_rss( 'rss2_url' ),
 				get_bloginfo_rss( 'atom_url' ),
 				get_bloginfo_rss( 'comments_rss2_url' ),
-				get_post_comments_feed_link( $post_id ),
 			];
 			$related_urls = array_merge( $related_urls, $feed_urls );
 		}
@@ -900,9 +914,11 @@ function get_expired_files( $path, $lifespan = 0 ) {
 /**
  * Flush object cache and clean cache directory
  *
+ * @param bool $rebuild_preload_queue Whether this is a full purge that should start preloading.
+ *
  * @since 1.0
  */
-function powered_cache_flush() {
+function powered_cache_flush( $rebuild_preload_queue = false ) {
 	if ( function_exists( 'wp_cache_flush' ) ) {
 		wp_cache_flush();
 	}
@@ -916,6 +932,13 @@ function powered_cache_flush() {
 	 * @since  1.0
 	 */
 	do_action( 'powered_cache_flushed' );
+
+	if ( $rebuild_preload_queue ) {
+		/**
+		 * Fires after the synchronous or background full purge finishes.
+		 */
+		do_action( 'powered_cache_full_purge_completed' );
+	}
 }
 
 /**
@@ -1130,11 +1153,12 @@ function get_response_headers() {
  *
  * @param string $url       URL
  * @param bool   $is_mobile Check mobile cache
- * @param bool   $is_gzip   check gzipped cache
+ * @param bool   $is_gzip   Check gzipped cache.
+ * @param bool   $match_query Check the requested query variant instead of the base file.
  *
  * @return bool
  */
-function is_url_cached( $url, $is_mobile = false, $is_gzip = false ) {
+function is_url_cached( $url, $is_mobile = false, $is_gzip = false, $match_query = false ) {
 	$file_name = 'index';
 	$url_parts = wp_parse_url( $url );
 
@@ -1144,6 +1168,16 @@ function is_url_cached( $url, $is_mobile = false, $is_gzip = false ) {
 
 	if ( $is_mobile ) {
 		$file_name .= '-mobile';
+	}
+
+	if ( $match_query && ! empty( $url_parts['query'] ) ) {
+		require_once __DIR__ . '/dropins/cache-query-key.php';
+		parse_str( $url_parts['query'], $query );
+		$variant = cache_query_key( $query, AdvancedCache::get_cache_query_string() );
+		if ( '' === $variant && array_diff_key( $query, array_flip( AdvancedCache::get_ignored_query_strings() ) ) ) {
+			return false;
+		}
+		$file_name .= $variant;
 	}
 
 	$file_name .= '.html';
@@ -1206,7 +1240,7 @@ function is_dir_empty( $dir ) {
  * @return string final URL
  */
 function get_doc_url( $path = null, $fragment = '' ) {
-	$doc_site       = 'https://docs.poweredcache.com/';
+	$doc_site       = 'https://poweredcache.com/docs/';
 	$utm_parameters = '?utm_source=wp_admin&utm_medium=plugin&utm_campaign=settings_page';
 
 	if ( ! empty( $path ) ) {

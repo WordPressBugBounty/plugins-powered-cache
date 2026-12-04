@@ -7,6 +7,9 @@
 
 namespace PoweredCache;
 
+use PoweredCache\Async\FullPreload;
+use PoweredCache\Async\IncrementalPreloadQueue;
+
 /**
  * Exposes settings schema payloads for admin UI consumers.
  *
@@ -80,6 +83,34 @@ class SettingsRestController {
 				'permission_callback' => array( $this, 'can_read_manifest' ),
 			)
 		);
+
+		register_rest_route(
+			self::REST_NAMESPACE,
+			'/settings/preload-stats',
+			array(
+				'methods'             => 'GET',
+				'callback'            => array( $this, 'get_preload_stats' ),
+				'permission_callback' => array( $this, 'can_read_manifest' ),
+			)
+		);
+		register_rest_route(
+			self::REST_NAMESPACE,
+			'/settings/preload-rebuild',
+			array(
+				'methods'             => 'POST',
+				'callback'            => array( $this, 'rebuild_preload_list' ),
+				'permission_callback' => array( $this, 'can_read_manifest' ),
+			)
+		);
+		register_rest_route(
+			self::REST_NAMESPACE,
+			'/settings/preload-cancel',
+			array(
+				'methods'             => 'POST',
+				'callback'            => array( $this, 'cancel_preload' ),
+				'permission_callback' => array( $this, 'can_read_manifest' ),
+			)
+		);
 	}
 
 	/**
@@ -89,6 +120,78 @@ class SettingsRestController {
 	 */
 	public function can_read_manifest() {
 		return \PoweredCache\Utils\can_control_all_settings();
+	}
+
+	/**
+	 * Return full-run and site-local incremental preload status together.
+	 *
+	 * @param \WP_REST_Request|null $request REST request.
+	 * @return array
+	 */
+	public function get_preload_stats( $request = null ) {
+		$full        = FullPreload::get_status();
+		// A preload requested from the admin bar, or while the run lock was busy, starts when the background runner picks it up.
+		$full['starting'] = ! $full['running'] && ( Preloader::is_manual_preload_queued() || FullPreload::is_start_scheduled() );
+		$details     = null === $request || '0' !== $request->get_param( 'details' );
+		$incremental = IncrementalPreloadQueue::get_activity();
+		if ( $details ) {
+			$incremental += IncrementalPreloadQueue::get_stats() + [ 'examples' => IncrementalPreloadQueue::get_problem_urls() ];
+		}
+		$date_format = get_option( 'date_format' ) . ' ' . get_option( 'time_format' );
+		if ( ! empty( $full['last_run']['finished_at'] ) ) {
+			$full['last_run']['finished_label'] = wp_date( $date_format, $full['last_run']['finished_at'] );
+		}
+		if ( ! empty( $full['cache_cleared_at'] ) ) {
+			$full['cache_cleared_label'] = wp_date( $date_format, $full['cache_cleared_at'] );
+		}
+		if ( ! empty( $full['next_run'] ) ) {
+			$full['next_run_label'] = wp_date( $date_format, $full['next_run'] );
+		}
+		if ( ! empty( $incremental['last_warmed_at'] ) ) {
+			$incremental['last_warmed_label'] = wp_date( $date_format, $incremental['last_warmed_at'] );
+		}
+		$time_format = get_option( 'time_format' );
+		if ( ! empty( $full['current_run']['waiting'] ) && ! empty( $full['current_run']['next_check'] ) ) {
+			$full['current_run']['next_check_label'] = wp_date( $time_format, $full['current_run']['next_check'] );
+		}
+		if ( ! empty( $incremental['next_check'] ) ) {
+			$incremental['next_check_label'] = wp_date( $time_format, $incremental['next_check'] );
+		}
+
+		return [
+			'full'        => $full,
+			'incremental' => $incremental,
+			'can_rebuild' => ! empty( \PoweredCache\Utils\get_settings()['enable_page_cache'] ),
+		];
+	}
+
+	/**
+	 * Rebuild the preload list without purging page cache.
+	 *
+	 * @return array|\WP_Error Whether discovery was scheduled.
+	 */
+	public function rebuild_preload_list() {
+		if ( empty( \PoweredCache\Utils\get_settings()['enable_page_cache'] ) ) {
+			return new \WP_Error( 'powered_cache_page_cache_disabled', __( 'Enable page cache before rebuilding the preload list.', 'powered-cache' ), [ 'status' => 409 ] );
+		}
+		if ( ! FullPreload::start( '', false, true ) ) {
+			return new \WP_Error( 'powered_cache_preload_rebuild_failed', __( 'Could not schedule the preload rebuild.', 'powered-cache' ), [ 'status' => 503 ] );
+		}
+		return [ 'scheduled' => true ];
+	}
+
+	/**
+	 * Stop the full preload, including one queued to start. Pages already preloaded stay cached.
+	 *
+	 * @return array|\WP_Error
+	 */
+	public function cancel_preload() {
+		if ( FullPreload::is_cli_running() ) {
+			return new \WP_Error( 'powered_cache_preload_cli', __( 'This preload runs in WP-CLI. Stop it in the terminal.', 'powered-cache' ), [ 'status' => 409 ] );
+		}
+		Preloader::cancel_manual_preload();
+		FullPreload::stop();
+		return [ 'stopped' => true ];
 	}
 
 	/**

@@ -68,6 +68,10 @@ class SettingsSaveService {
 			$old_settings = $this->repository->all();
 		}
 
+		$settings += array_intersect_key(
+			$old_settings,
+			array_fill_keys( [ 'preload_full_mode', 'preload_schedule_time', 'preload_additional_urls' ], true )
+		);
 		$settings = SettingsSchema::enforce_editable( $settings, $old_settings );
 
 		$this->repository->save( $settings );
@@ -163,7 +167,7 @@ class SettingsSaveService {
 	protected function cancel_preloading() {
 		\PoweredCache\Utils\log( 'Cancel preload process - Settings toggle' );
 		$cache_preloader = CachePreloader::factory();
-		$cache_preloader->delete_all();
+		$cache_preloader->cancel_process( $this->network_wide );
 	}
 
 	/**
@@ -172,7 +176,6 @@ class SettingsSaveService {
 	protected function start_preloading() {
 		\PoweredCache\Utils\log( 'Enable Preloader - Settings toggle' );
 		Preloader::factory()->setup_preload_queue();
-		Preloader::factory()->dispatch_preload_queue();
 	}
 
 	/**
@@ -205,6 +208,7 @@ class SettingsSaveService {
 			'preload_homepage',
 			'preload_public_posts',
 			'preload_public_tax',
+			'preload_additional_urls',
 			'enable_sitemap_preload',
 			'preload_sitemap',
 		);

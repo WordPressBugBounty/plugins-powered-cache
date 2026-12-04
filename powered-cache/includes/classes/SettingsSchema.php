@@ -28,9 +28,11 @@ class SettingsSchema {
 	const SANITIZE_INTEGER  = 'integer';
 	const SANITIZE_TEXT     = 'text';
 	const SANITIZE_TEXTAREA = 'textarea';
+	const SANITIZE_URL_LINES = 'url_lines';
 	const SANITIZE_ARRAY    = 'array';
 	const SANITIZE_ENUM     = 'enum';
 	const SANITIZE_CSS      = 'css';
+	const SANITIZE_TIME     = 'time';
 
 	/**
 	 * Return the schema for all current settings.
@@ -113,16 +115,21 @@ class SettingsSchema {
 			'cdn_zone'                         => self::field( self::TYPE_ARRAY, array( '' ), 'cdn', self::SANITIZE_ARRAY, false, array( 'enable_cdn' ) ),
 			'cdn_rejected_files'               => self::field( self::TYPE_STRING, '', 'cdn', self::SANITIZE_TEXTAREA, false, array( 'enable_cdn' ) ),
 			'enable_cache_preload'             => self::field( self::TYPE_BOOLEAN, false, 'preload', self::SANITIZE_BOOLEAN ),
-			'preload_homepage'                 => self::field( self::TYPE_BOOLEAN, true, 'preload', self::SANITIZE_BOOLEAN, false, array( 'enable_cache_preload' ) ),
-			'preload_public_posts'             => self::field( self::TYPE_BOOLEAN, true, 'preload', self::SANITIZE_BOOLEAN, false, array( 'enable_cache_preload' ) ),
-			'preload_public_tax'               => self::field( self::TYPE_BOOLEAN, true, 'preload', self::SANITIZE_BOOLEAN, false, array( 'enable_cache_preload' ) ),
+			'preload_full_mode'                => self::field( self::TYPE_ENUM, 'automatic', 'preload', self::SANITIZE_ENUM, false, array(), array( 'automatic', 'manual', 'scheduled' ) ),
+			'preload_schedule_time'            => self::field( self::TYPE_STRING, '02:00', 'preload', self::SANITIZE_TIME ),
+			'preload_homepage'                 => self::field( self::TYPE_BOOLEAN, true, 'preload', self::SANITIZE_BOOLEAN ),
+			'preload_public_posts'             => self::field( self::TYPE_BOOLEAN, true, 'preload', self::SANITIZE_BOOLEAN ),
+			'preload_public_tax'               => self::field( self::TYPE_BOOLEAN, true, 'preload', self::SANITIZE_BOOLEAN ),
+			'preload_additional_urls'          => self::field( self::TYPE_STRING, '', 'preload', self::SANITIZE_URL_LINES ),
 			'enable_sitemap_preload'           => self::field( self::TYPE_BOOLEAN, false, 'preload', self::SANITIZE_BOOLEAN, true ),
+			'preload_speed'                    => self::field( self::TYPE_ENUM, 'balanced', 'preload', self::SANITIZE_ENUM, false, array(), array( 'gentle', 'balanced', 'fast', 'custom' ) ),
 			'preload_request_interval'         => self::field( self::TYPE_INTEGER, 2, 'preload', self::SANITIZE_INTEGER ),
 			'preload_sitemap'                  => self::field( self::TYPE_STRING, '', 'preload', self::SANITIZE_TEXTAREA, true, array( 'enable_sitemap_preload' ) ),
 			'prefetch_dns'                     => self::field( self::TYPE_STRING, '', 'preload', self::SANITIZE_TEXTAREA ),
 			'preconnect_resource'              => self::field( self::TYPE_STRING, '', 'preload', self::SANITIZE_TEXTAREA ),
 			'preload_fonts'                    => self::field( self::TYPE_STRING, '', 'preload', self::SANITIZE_TEXTAREA ),
 			'prefetch_links'                   => self::field( self::TYPE_BOOLEAN, false, 'preload', self::SANITIZE_BOOLEAN, true ),
+			'prefetch_links_mode'              => self::field( self::TYPE_ENUM, 'prefetch', 'preload', self::SANITIZE_ENUM, true, array( 'prefetch_links' ), array( 'prefetch', 'prerender' ) ),
 			'enable_lcp_optimization'          => self::field( self::TYPE_BOOLEAN, false, 'preload', self::SANITIZE_BOOLEAN, true ),
 			'db_cleanup_post_revisions'        => self::field( self::TYPE_BOOLEAN, false, 'database', self::SANITIZE_BOOLEAN ),
 			'db_cleanup_auto_drafts'           => self::field( self::TYPE_BOOLEAN, false, 'database', self::SANITIZE_BOOLEAN ),
@@ -225,7 +232,7 @@ class SettingsSchema {
 			'preload_homepage'             => true,
 			'preload_public_posts'         => true,
 			'preload_public_tax'           => true,
-			'preload_request_interval'     => 2,
+			'preload_speed'                => 'balanced',
 			'cache_footprint'              => true,
 			'async_cache_cleaning'         => false,
 		);

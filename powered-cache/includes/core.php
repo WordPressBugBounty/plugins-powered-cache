@@ -10,6 +10,8 @@ namespace PoweredCache\Core;
 use PoweredCache\Async\CachePreloader;
 use PoweredCache\Async\CachePurger;
 use PoweredCache\Async\DatabaseOptimizer;
+use PoweredCache\Async\FullPreload;
+use PoweredCache\Async\IncrementalPreloadQueue;
 use PoweredCache\CompatibilityRules;
 use PoweredCache\Config;
 use PoweredCache\SettingsRestController;
@@ -82,6 +84,8 @@ function init() {
  * @return void
  */
 function activate( $network_wide ) {
+	IncrementalPreloadQueue::maybe_install_schema();
+
 	$settings = \PoweredCache\Utils\get_settings( $network_wide );
 	Config::factory()->save_configuration( $settings, $network_wide );
 }
@@ -100,7 +104,8 @@ function deactivate( $network_wide ) {
 
 	// cancel async jobs
 	$cache_preloader = CachePreloader::factory();
-	$cache_preloader->cancel_process();
+	$cache_preloader->cancel_process( $network_wide );
+	FullPreload::deactivate();
 	$db_optimizer = DatabaseOptimizer::factory();
 	$db_optimizer->cancel_process();
 	$cache_purger = CachePurger::factory();
@@ -264,7 +269,7 @@ function admin_scripts( $hook ) {
 
 	wp_add_inline_script(
 		'powered-cache-admin',
-		'window.poweredCacheSettingsApp = ' . wp_json_encode( $settings_app_config ) . ';',
+		'window.poweredCacheSettingsApp = ' . wp_json_encode( $settings_app_config, JSON_HEX_TAG ) . ';',
 		'before'
 	);
 
@@ -397,4 +402,5 @@ function register_async_process() {
 	DatabaseOptimizer::factory();
 	CachePurger::factory();
 	CachePreloader::factory();
+	IncrementalPreloadQueue::setup();
 }
