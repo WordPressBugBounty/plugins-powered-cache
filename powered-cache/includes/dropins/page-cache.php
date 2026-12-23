@@ -235,6 +235,20 @@ function powered_cache_page_buffer( $buffer, $flags ) {
 		return $buffer;
 	}
 
+	// The cache file is picked from the cookies alone, so check who WordPress built the page for before storing it
+	if ( ! powered_cache_can_store_for_current_user() ) {
+		powered_cache_add_cache_miss_header( "Logged-in user could not be matched to a user cache" );
+
+		return $buffer;
+	}
+
+	// Don't cache private REST API responses, like the WooCommerce cart of a guest
+	if ( defined( 'REST_REQUEST' ) && REST_REQUEST && powered_cache_has_private_header( headers_list() ) ) {
+		powered_cache_add_cache_miss_header( "REST API response is marked as private" );
+
+		return $buffer;
+	}
+
 	// Don't cache password protected posts
 	if ( ! empty( $post->post_password ) ) {
 		powered_cache_add_cache_miss_header( "Password protected posts are not cached" );
@@ -362,10 +376,11 @@ function powered_cache_page_buffer( $buffer, $flags ) {
 	}
 
 
-	$meta_file_name = 'meta.php';
+	$index_name     = powered_cache_index_file();
+	$meta_file_name = powered_cache_meta_file( $index_name );
 	$meta_file      = '<?php exit; ?>' . PHP_EOL;
 
-	$meta_params = array(); // holds to metadata for cached file
+	$meta_params = [ 'headers' => [] ];
 
 	$response_headers = \PoweredCache\Utils\get_response_headers();
 
@@ -402,10 +417,8 @@ function powered_cache_page_buffer( $buffer, $flags ) {
 	file_put_contents( $path . '/' . $meta_file_name, $meta_file_contents );
 	touch( $path . '/' . $meta_file_name, $modified_time );
 
-	if ( ! empty( $meta_params['headers']['Content-Type'] ) ) {
+	if ( ! empty( $meta_params['headers']['Content-Type'] ) && strpos( $meta_params['headers']['Content-Type'], 'text/html' ) === false ) {
 		$index_name = powered_cache_index_file( $meta_params['headers']['Content-Type'] );
-	} else {
-		$index_name = powered_cache_index_file();
 	}
 
 	if ( $GLOBALS['powered_cache_options']['gzip_compression'] && function_exists( 'gzencode' ) ) {
@@ -431,6 +444,10 @@ function powered_cache_page_buffer( $buffer, $flags ) {
 
 	header( 'X-Powered-Cache: MISS' );
 
+	if ( ! empty( $GLOBALS['powered_cache_vary_cookies'] ) ) {
+		header( 'Vary: Cookie', false );
+	}
+
 	header( 'Last-Modified: ' . gmdate( 'D, d M Y H:i:s', $modified_time ) . ' GMT' );
 
 	if ( function_exists( 'ob_gzhandler' ) && $GLOBALS['powered_cache_options']['gzip_compression'] ) {
@@ -438,6 +455,18 @@ function powered_cache_page_buffer( $buffer, $flags ) {
 	} else {
 		return $buffer;
 	}
+}
+
+
+/**
+ * Keep the headers of each page variant (user, mobile, cookie, query string) next to its body.
+ * The response type is stored in the metadata, so use the default index name before looking it up.
+ *
+ * @param string $index_name Index filename before applying the content type.
+ * @return string
+ */
+function powered_cache_meta_file( $index_name ) {
+	return $index_name . '.meta.php';
 }
 
 
@@ -451,24 +480,26 @@ function powered_cache_serve_cache() {
 
 	$path = rtrim( $GLOBALS['powered_cache_options']['cache_location'], '/' ) . '/powered-cache/' . rtrim( powered_cache_get_url_path(), '/' ) . '/';
 
-	$meta_file = $path . '/meta.php';
+	$file_name      = powered_cache_index_file();
+	$meta_file      = $path . powered_cache_meta_file( $file_name );
+	$vary_by_cookie = ! empty( $GLOBALS['powered_cache_vary_cookies'] );
 
-	$header_params = [];
-	$content_type  = 'text/html';
+	$meta_contents = @file_get_contents( $meta_file );
+	$meta_contents = str_replace( '<?php exit; ?>', '', (string) $meta_contents );
+	$meta_params   = json_decode( trim( $meta_contents ), true );
 
-	if ( @file_exists( $meta_file ) ) {
-		$meta_contents = trim( file_get_contents( $meta_file ) );
-		$meta_contents = str_replace( '<?php exit; ?>', '', $meta_contents );
-		$meta_params   = json_decode( trim( $meta_contents ), true );
-		$header_params = $meta_params['headers'];
+	// Rebuild older entries instead of serving a variant with shared or missing headers.
+	if ( ! is_array( $meta_params['headers'] ?? null ) ) {
+		return;
 	}
 
-	if ( ! empty( $header_params['Content-Type'] ) ) {
-		$content_type = $header_params['Content-Type'];
+	$header_params = $meta_params['headers'];
+
+	if ( ! empty( $header_params['Content-Type'] ) && strpos( $header_params['Content-Type'], 'text/html' ) === false ) {
+		$file_name = powered_cache_index_file( $header_params['Content-Type'] );
 	}
 
 
-	$file_name = powered_cache_index_file( $content_type );
 	$file_path = $path . $file_name;
 
 	// check file exists?
@@ -480,7 +511,8 @@ function powered_cache_serve_cache() {
 
 	header( 'Cache-Control: no-cache' ); // Check back in an hour
 
-	if ( ! empty( $modified_time ) && ! empty( $_SERVER['HTTP_IF_MODIFIED_SINCE'] ) && strtotime( $_SERVER['HTTP_IF_MODIFIED_SINCE'] ) === $modified_time ) {
+	// Two cookie variants can have the same timestamp but different headers.
+	if ( ! $vary_by_cookie && ! empty( $modified_time ) && ! empty( $_SERVER['HTTP_IF_MODIFIED_SINCE'] ) && strtotime( $_SERVER['HTTP_IF_MODIFIED_SINCE'] ) === $modified_time ) {
 		header( $_SERVER['SERVER_PROTOCOL'] . ' 304 Not Modified', true, 304 );
 		exit;
 	}
@@ -494,7 +526,7 @@ function powered_cache_serve_cache() {
 			return;
 		}
 
-		if ( ! $powered_cache_slash_check && ! empty( $current_path ) && '/' === substr( $current_path, - 1 ) ) {
+		if ( ! $powered_cache_slash_check && ! empty( $current_path ) && $current_path !== '/' && '/' === substr( $current_path, - 1 ) ) {
 			header( 'X-Powered-Cache: Passing to WordPress' );
 
 			return;
@@ -507,6 +539,10 @@ function powered_cache_serve_cache() {
 			foreach ( $header_params as $key => $response_header ) {
 				header( $response_header );
 			}
+		}
+
+		if ( $vary_by_cookie ) {
+			header( 'Vary: Cookie', false );
 		}
 
 		header( 'X-Powered-Cache: PHP' );
@@ -540,18 +576,54 @@ function powered_cache_get_url_path() {
 	return rtrim( $host, '/' ) . $request_uri;
 }
 
+/**
+ * Get the logged-in cookie value of the request. The value is not verified, WordPress isn't loaded yet.
+ *
+ * Another WordPress on the same domain can add its own logged-in cookie, so all of them are combined.
+ *
+ * @return string|false
+ */
 function powered_cache_get_user_cookie() {
-	if ( empty( $_COOKIE ) ) {
-		return false;
-	}
+	$user_cookies = [];
 
 	foreach ( $_COOKIE as $c_key => $val ) {
-		if ( false !== strpos( $c_key, 'wordpress_logged_in_' ) ) {
-			return $val;
+		if ( is_string( $val ) && false !== strpos( $c_key, 'wordpress_logged_in_' ) ) {
+			$user_cookies[] = $val;
 		}
 	}
 
-	return false;
+	return $user_cookies ? implode( '|', $user_cookies ) : false;
+}
+
+/**
+ * Whether the page was built for the same kind of visitor that its cache file is served to.
+ *
+ * - A user without a logged-in cookie (application password, API key) would be stored in the public cache.
+ * - A logged-in cookie that WordPress rejected is forged or expired.
+ * - REST API authorization also depends on the nonce, which can't be checked when serving from the cache.
+ *
+ * @return bool
+ */
+function powered_cache_can_store_for_current_user() {
+	$is_logged_in   = function_exists( 'is_user_logged_in' ) && is_user_logged_in();
+	$has_user_cache = ! empty( $GLOBALS['powered_cache_options']['loggedin_user_cache'] ) && false !== powered_cache_get_user_cookie();
+
+	if ( $is_logged_in && defined( 'REST_REQUEST' ) && REST_REQUEST ) {
+		return false;
+	}
+
+	return $is_logged_in === $has_user_cache;
+}
+
+/**
+ * Whether the response headers forbid storing the response in a shared cache.
+ *
+ * @param array $headers Response headers as "Name: value" lines.
+ *
+ * @return bool
+ */
+function powered_cache_has_private_header( $headers ) {
+	return (bool) preg_grep( '/^Cache-Control:.*\b(no-store|private)\b/i', $headers );
 }
 
 
@@ -587,10 +659,8 @@ function powered_cache_index_file( $content_type = 'text/html' ) {
 	if ( ! empty( $GLOBALS['powered_cache_options']['loggedin_user_cache'] ) ) {
 		$usr_cookie = powered_cache_get_user_cookie();
 		if ( false !== $usr_cookie ) {
-			$cookie_info = explode( '|', $usr_cookie );
-
-			// user specific cache index
-			$file_name .= '-user_' . $cookie_info[0] . '-' . substr( sha1( $cookie_info[0] ), 0, 6 );
+			// Hash the whole cookie: it holds the secret session token, so the name can't be guessed from the username
+			$file_name .= '-user_' . sha1( $usr_cookie );
 		}
 	}
 
